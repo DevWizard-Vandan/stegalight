@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import os
 import time
@@ -18,11 +19,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from core_crypto_ecc.payload import machine_name_to_id, timestamp_min_from_datetime
 
 from . import optibridge, optibridge_pro
+from .registry import DesktopRegistry, IdentityCollision
 from .service import StegaLightService, read_rgb_image
 from cinema_engine.video_io import MAX_VIDEO_BYTES
 from cinema_engine import video_pipeline
@@ -38,6 +40,21 @@ MAX_FRAME_UPLOADS = 80
 class CropOptions(BaseModel):
     quad_points: list[tuple[float, float]] | None = None
     target_size: tuple[int, int] | None = None
+
+
+class DesktopIdentity(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    user_id: int = Field(ge=0, le=0xFFFFFF)
+    display_name: str = Field(min_length=1, max_length=128)
+    machine_name: str = Field(min_length=1, max_length=128)
+
+    @field_validator("display_name", "machine_name")
+    @classmethod
+    def printable_name(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("Names must contain printable characters")
+        return value
 
 
 class Message(BaseModel):
@@ -79,8 +96,11 @@ def _crop_options(quad_points: str | None, target_size: str | None) -> CropOptio
         raise HTTPException(422, 'Invalid screen corners or target size') from exc
 
 
-def create_app() -> FastAPI:
+def create_app(registry_path: Path | None = None) -> FastAPI:
     app = FastAPI(title="StegaLight", lifespan=lifespan)
+    registry = DesktopRegistry(registry_path or Path(os.getenv(
+        "STEGALIGHT_REGISTRY_PATH", str(STATIC.parents[1] / "artifacts" / "desktop_registry.sqlite3"))))
+    registry_token = os.getenv("STEGALIGHT_REGISTRY_TOKEN")
     origins = [origin.strip() for origin in os.getenv("STEGALIGHT_ALLOWED_ORIGINS", "").split(",") if origin.strip()]
     if origins:
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET"])
@@ -122,6 +142,19 @@ def create_app() -> FastAPI:
                            "multitile_holdout_unmarked_count": 50, "multitile_holdout_wrong_accepts": 0,
                            "multitile_holdout_marked_count": 200}}
 
+    @app.post("/api/registry/register")
+    def register_desktop(identity: DesktopIdentity, request: Request) -> dict:
+        if registry_token and not hmac.compare_digest(
+            request.headers.get("Authorization", "").encode(), f"Bearer {registry_token}".encode()
+        ):
+            raise HTTPException(401, "Invalid registry token", headers={"WWW-Authenticate": "Bearer"})
+        try:
+            machine_id = registry.register(identity.user_id, identity.display_name, identity.machine_name)
+        except IdentityCollision as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"user_id": identity.user_id, "display_name": identity.display_name,
+                "machine_name": identity.machine_name, "machine_id": machine_id}
+
     @app.get("/api/tile", response_model=None)
     def tile(
         request: Request,
@@ -153,7 +186,7 @@ def create_app() -> FastAPI:
         try:
             result = request.app.state.service.decode_uploaded_image(_read_upload(file, IMAGE_LIMIT),
                                                                      crop.quad_points, crop.target_size)
-            return video_pipeline.label_cinema_payload(result)
+            return registry.label(video_pipeline.label_cinema_payload(result))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -164,8 +197,9 @@ def create_app() -> FastAPI:
     ) -> dict:
         crop = _crop_options(quad_points, target_size)
         try:
-            return video_pipeline.decode_leaked_video(_read_upload(file, MAX_VIDEO_BYTES), request.app.state.service,
-                                                      crop.quad_points, crop.target_size)
+            result = video_pipeline.decode_leaked_video(_read_upload(file, MAX_VIDEO_BYTES), request.app.state.service,
+                                                       crop.quad_points, crop.target_size)
+            return registry.label(result)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
