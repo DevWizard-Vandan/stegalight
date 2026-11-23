@@ -1,0 +1,16 @@
+[project]
+name = "stegalight"
+version = "0.1.0"
+description = "Screen watermark coding and differentiable screen-to-camera simulation"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.packages.find]
+include = ["core_crypto_ecc*", "steganet_ml*"]

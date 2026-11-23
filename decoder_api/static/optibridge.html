@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OptiBridge · StegaLight</title><link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/common.js" defer></script><script src="/static/bridge.js" defer></script><script src="/static/bridge-pro.js" defer></script>
+</head>
+<body>
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/verify-leak">Verify leak</a></nav></header>
+  <main class="shell">
+    <div class="intro"><h1>OptiBridge</h1><p>Transfer data through visible optical packets.</p></div>
+    <label class="bridge-mode">Transfer mode<select id="bridge-mode"><option value="qr">Visible QR</option><option value="pro">OptiBridge Pro · Authorized Diode Stream</option></select></label>
+    <div id="qr-mode">
+    <div class="tabs" role="tablist" aria-label="OptiBridge mode"><button id="send-tab" role="tab" aria-controls="transmit" aria-selected="true" type="button">Transmitter</button><button id="receive-tab" role="tab" aria-controls="receive" aria-selected="false" tabindex="-1" type="button">Receiver</button></div>
+    <section id="transmit" class="panel bridge-layout" role="tabpanel" aria-labelledby="send-tab">
+      <div>
+        <label>Demo message<textarea id="message" maxlength="512" rows="3">STEGALIGHT-OPTICAL-DEMO-2026</textarea></label>
+        <label>Playback speed <output id="fps-value">4 FPS</output><input id="fps" type="range" min="2" max="15" value="4"></label>
+        <div class="actions"><button id="play" type="button">Generate &amp; play packets</button><button id="pause" class="secondary" type="button" disabled>Pause</button></div>
+        <button id="simulate" class="secondary" type="button">Generate Simulated Optical Burst &amp; Test Receiver</button>
+        <p id="send-status" class="hint" role="status"></p>
+      </div>
+      <div class="qr-stage"><canvas id="packet" width="256" height="256" aria-label="Visible optical packet"></canvas><p id="packet-caption" class="hint">Generate packets to start playback</p></div>
+    </section>
+    <section id="receive" class="panel" role="tabpanel" aria-labelledby="receive-tab" hidden>
+      <label>Frame images or one short recording<input id="captures" type="file" multiple accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,.mp4,.webm"></label>
+      <div class="actions"><button id="recover" type="button" disabled>Recover packets</button><span id="receive-status" class="hint" role="status"></span></div>
+      <div id="recovery" aria-live="polite"></div>
+    </section>
+    </div>
+    <div id="pro-mode" hidden>
+      <div class="tabs" role="tablist" aria-label="OptiBridge Pro">
+        <button id="pro-send-tab" type="button" role="tab" aria-selected="true" aria-controls="pro-send">Transmitter</button>
+        <button id="pro-receive-tab" type="button" role="tab" aria-selected="false" aria-controls="pro-receive" tabindex="-1">Receiver</button>
+      </div>
+      <section id="pro-send" class="panel pro-layout" role="tabpanel" aria-labelledby="pro-send-tab">
+        <div>
+          <label>Text or key<textarea id="pro-text" maxlength="4096" rows="4"></textarea></label>
+          <label>Or choose a file, up to 4 KB<input type="file" id="pro-file"></label>
+          <label>Playback speed <output for="pro-fps" id="pro-fps-value">6 FPS</output><input type="range" min="2" max="15" value="6" id="pro-fps"></label>
+          <label class="check"><input id="pro-approved" type="checkbox"> I authorize this visible transfer</label>
+          <div class="actions">
+            <button id="pro-play" type="button" disabled>Start transfer</button>
+            <button id="pro-stop" type="button" class="secondary" disabled>Stop transfer</button>
+          </div>
+          <p id="pro-send-status" class="hint" role="status"></p>
+          <dl id="pro-send-audit" class="bridge-audit" hidden></dl>
+        </div>
+        <div class="qr-stage pro-stage">
+          <p class="transfer-banner" id="pro-active" hidden>AUTHORIZED UNIDIRECTIONAL OPTICAL TRANSFER ACTIVE</p>
+          <canvas id="pro-packet" width="552" height="552" aria-label="Visible OptiBridge Pro RGB packet" hidden></canvas>
+          <p id="pro-packet-caption" class="hint" hidden></p>
+        </div>
+      </section>
+      <section id="pro-receive" class="panel" role="tabpanel" aria-labelledby="pro-receive-tab" hidden>
+        <label>Frame images or one MP4/WebM recording<input id="pro-captures" type="file" multiple accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,.mp4,.webm"></label>
+        <div class="actions">
+          <button id="pro-recover" type="button" disabled>Recover file</button>
+          <button id="pro-camera-start" type="button" class="secondary">Start camera capture</button>
+          <button id="pro-camera-stop" type="button" class="secondary" hidden>Stop camera</button>
+        </div>
+        <p id="pro-receive-status" class="hint" role="status"></p>
+        <video id="pro-camera-preview" class="pro-camera" playsinline muted autoplay hidden></video>
+        <div id="pro-recovery" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

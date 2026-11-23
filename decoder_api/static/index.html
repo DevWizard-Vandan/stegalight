@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="StegaLight optical watermarking and forensic analysis">
+  <title>Command Center · StegaLight</title><link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/home.js" defer></script>
+</head>
+<body>
+  <header class="top"><a class="brand" href="/">StegaLight</a><span class="status" id="device" role="status">Loading model status</span></header>
+  <main class="shell">
+    <div class="intro"><h1>Command Center</h1><p>Protect confidential screens, inspect suspected leaks, and test visible optical packet transfer.</p></div>
+    <section class="stats" aria-label="Frozen Phase 3 benchmarks">
+      <article><span>Minimum clean PSNR</span><strong>40.057 <small>dB</small></strong></article>
+      <article><span>Severe holdout recovery</span><strong>90<small>%</small></strong><span>95% severe main-set oracle</span></article>
+      <article><span>Holdout unmarked false positives</span><strong>0 <small>/ 50</small></strong><span>0 wrong accepts on 200 marked captures</span></article>
+    </section>
+    <section class="launch-grid" aria-label="StegaLight tools">
+      <a class="launch" href="/demo-screen"><span class="launch-mark" aria-hidden="true">◫</span><h2>Protected data room</h2><p>Open the Project Helios dashboard and calibrate the live browser watermark.</p><span>Open protected screen →</span></a>
+      <a class="launch" href="/verify-leak"><span class="launch-mark" aria-hidden="true">⌖</span><h2>Forensic investigation</h2><p>Upload a capture and recover the employee, machine, and timestamp encoded on screen.</p><span>Investigate a leak →</span></a>
+      <a class="launch" href="/optibridge"><span class="launch-mark" aria-hidden="true">▦</span><h2>OptiBridge</h2><p>Transmit and recover a message with visible QR packets and a whole-message checksum.</p><span>Open optical bridge →</span></a>
+      <a class="launch" href="/cinema-demo"><h2>Cinema mastering</h2><p>Preview a studio watermark and trace it through a video capture.</p><span>Open cinema demo</span></a>
+    </section>
+    <footer class="checkpoint"><span>Format 5 checkpoint SHA256</span><code id="checkpoint">Loading</code></footer>
+  </main>
+</body>
+</html>

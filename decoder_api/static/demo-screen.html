@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Project Helios · StegaLight</title><link rel="stylesheet" href="/static/styles.css">
+  <script src="/web_sdk/stegalight-sdk.js" defer></script><script src="/static/common.js" defer></script><script src="/static/demo.js" defer></script>
+</head>
+<body class="demo-body">
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/verify-leak">Verify leak</a><button id="theme" class="secondary" type="button" aria-pressed="false">Light mode</button></nav></header>
+  <main class="demo-shell">
+    <h1 class="sr-only">Project Helios — Q4 M&amp;A Confidential Data Room</h1>
+    <div class="dashboard-scroll"><div id="dashboard"></div></div>
+    <section class="panel" id="simulation" hidden>
+      <h2>Simulated leak analysis</h2><div id="verdict" aria-live="polite"></div>
+      <a id="download" class="button secondary" download="helios-simulated-leak.png" hidden>Download simulated capture</a>
+    </section>
+  </main>
+  <details class="dock" open>
+    <summary>StegaLight Live Calibration Dock</summary>
+    <div class="dock-content">
+      <label>Employee<select id="employee"><option value="4829">#4829 Rohan S.</option><option value="1024">#1024 Ananya K.</option><option value="7701">#7701 Vikram D.</option><option value="custom">Custom user ID</option></select></label>
+      <label id="custom-field" hidden>Custom user ID<input id="custom-id" type="number" min="0" max="16777215" step="1" value="4829"></label>
+      <label>Machine<select id="machine"><option>BLR-FIN-09</option><option>HYD-RISK-02</option><option>MUM-IB-04</option><option>DEL-AUDIT-01</option></select></label>
+      <label>Optical strength <output id="strength-value">1.0×</output><input id="strength" type="range" min="0.5" max="4" step="0.1" value="1"></label>
+      <output id="gain-value" class="hint" for="strength theme"></output>
+      <p class="hint">1.0x default &middot; 4.0x camera calibration</p>
+      <label>Tile Scale<select id="demo-tile-scale">
+        <option value="1" selected>Fine-Crop (1× · 256 px)</option>
+        <option value="2">WhatsApp-Proof (2× · 512 px)</option>
+      </select></label>
+      <label class="check"><input id="visible" type="checkbox" checked> Overlay on</label>
+      <label class="check"><input id="temporal" type="checkbox"> 60 Hz temporal polarity inversion (+W/−W)</label>
+      <label class="check"><input id="show-tile" type="checkbox"> Amplified tile preview</label>
+      <img id="tile-preview" class="tile-preview" alt="Amplified optical tile" hidden>
+      <label class="check"><input id="jpeg" type="checkbox" checked> Simulate 75% crop and JPEG Q60</label>
+      <button id="simulate" type="button" disabled>Simulate &amp; Verify WhatsApp Leak</button>
+      <p id="dock-status" class="hint" role="status">Loading optical tile…</p>
+    </div>
+  </details>
+</body>
+</html>

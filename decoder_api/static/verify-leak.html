@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Verify Leak · StegaLight</title><link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/common.js" defer></script><script src="/static/verify.js" defer></script>
+</head>
+<body>
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/demo-screen">Protected screen</a><a href="/cinema-demo">Cinema demo</a></nav></header>
+  <main class="shell">
+    <div class="intro"><h1>Forensic leak investigation</h1><p>Inspect a screen photo, screenshot, or video clip for a StegaLight watermark.</p></div>
+    <section class="panel">
+      <label class="drop" id="drop">Drop a PNG, JPEG, WebP, MP4, MOV, or WebM here<input id="photo" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"></label>
+      <p class="hint" id="upload-status" role="status"></p>
+      <div id="preview-area" hidden>
+        <div class="actions"><label class="check"><input id="crop" type="checkbox"> Manual 4-corner screen crop</label><span id="crop-help" class="hint" hidden>Drag TL, TR, BR, BL onto the screen corners.</span></div>
+        <canvas id="preview" class="photo-preview" aria-label="Uploaded photo and screen crop handles"></canvas>
+        <div id="auto-screen" class="actions" hidden>
+          <span class="hint" role="status">Auto-detected monitor screen</span>
+          <button id="adjust-screen" type="button" class="secondary">Adjust detected corners</button>
+        </div>
+        <div id="corner-controls" class="corner-controls" hidden aria-label="Keyboard-accessible corner coordinates"></div>
+        <div class="actions"><button id="decode" type="button">Run StegaNet Forensic Decode</button><span class="hint" id="decode-status" role="status"></span></div>
+      </div>
+    </section>
+    <div id="verdict" aria-live="polite"></div>
+  </main>
+</body>
+</html>

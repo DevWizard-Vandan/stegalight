@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Cinema mastering | StegaLight</title>
+  <link rel="stylesheet" href="/static/styles.css"><link rel="stylesheet" href="/static/cinema.css">
+  <script src="/static/common.js" defer></script><script src="/static/cinema.js" defer></script>
+</head>
+<body class="cinema-page">
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/verify-leak">Verify a capture</a></nav></header>
+  <main class="cinema-shell">
+    <div class="intro"><h1>Cinema mastering</h1><p>Preview a content-adaptive watermark and trace it through a simulated camera recording.</p></div>
+    <div class="cinema-grid">
+      <section class="cinema-view" aria-label="Cinematic reference viewport">
+        <div class="cinema-stage" id="cinema-drop">
+          <canvas id="cinema-output" width="960" height="540" aria-label="Watermarked cinema preview"></canvas>
+          <video id="cinema-source" playsinline muted loop preload="auto" hidden></video>
+          <span id="cinema-mask-warning" class="cinema-mask-warning" role="status" hidden>MASK PREVIEW ONLY &#8212; DISABLE BEFORE CAPTURE</span>
+        </div>
+        <div class="cinema-toolbar">
+          <button id="cinema-play" class="secondary" type="button" disabled>Pause</button>
+          <button id="cinema-fullscreen" type="button" aria-keyshortcuts="F" disabled>⛶ Fullscreen Cinema Mode</button>
+          <label class="cinema-pick button secondary">Choose clip<input id="cinema-file" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov" class="sr-only"></label>
+          <button id="cinema-reset" class="secondary" type="button" hidden>Use reference clip</button>
+          <span class="hint" id="cinema-title">Night flyover · reference clip</span>
+        </div>
+      </section>
+      <aside class="panel cinema-controls">
+        <label>Demo identity<select id="cinema-preset">
+          <option value="theatre">IMAX Theatre DCP</option><option value="ott">OTT Stream (Dolby Vision)</option><option value="studio">Marvel / VFX Dailies</option>
+        </select></label>
+        <label>Watermark profile<select id="cinema-strength">
+          <option value="studio">Studio Video &#183; 46 dB</option>
+          <option value="hybrid" selected>OTT Hybrid (Photo + Video) &#183; 42.5 dB</option>
+          <option value="calibration">High-Margin Calibration &#183; 39.5 dB</option>
+        </select></label>
+        <label>Tile Scale<select id="cinema-tile-scale">
+          <option value="2" selected>Broadcast / WhatsApp 480p-Proof (2× · 512 px)</option>
+          <option value="1">Fine-Crop (1× · 256 px)</option>
+        </select></label>
+        <label class="check"><input id="cinema-cover" type="checkbox" checked> Fill viewport (crop to cover)</label>
+        <label class="check"><input id="cinema-mask" type="checkbox"> Inspect JND mask</label>
+        <h2>Live quality</h2>
+        <dl class="cinema-meters" aria-label="Sampled live quality measurements">
+          <div><dt>PSNR</dt><dd id="cinema-psnr">—</dd></div>
+          <div><dt>SSIM</dt><dd id="cinema-ssim">—</dd></div>
+          <div><dt>Mean ΔE</dt><dd id="cinema-delta">—</dd></div>
+        </dl>
+        <button id="cinema-export" type="button" disabled>Export 3-second MP4 &amp; trace</button>
+        <p class="hint" id="cinema-status" role="status">Preparing reference clip.</p>
+      </aside>
+    </div>
+    <section class="panel cinema-result" id="cinema-result" hidden>
+      <div class="actions"><h2>Forensic trace</h2><a class="secondary button" id="cinema-download" download="stegalight-cam-rip.mp4">Download MP4</a></div>
+      <p class="hint" id="cinema-export-quality"></p>
+      <div id="cinema-verdict" aria-live="polite"></div>
+    </section>
+  </main>
+</body>
+</html>
