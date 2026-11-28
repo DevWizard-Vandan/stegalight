@@ -135,7 +135,7 @@ class EndpointHeartbeat(DesktopIdentity):
     agent_version: str = Field(min_length=1, max_length=32)
     strength: float = Field(ge=0, le=10)
     tile_scale: Literal[1., 2.]
-    profile: Literal["standard", "stealth", "dark_stealth", "dark-stealth"]
+    profile: Literal["adaptive", "standard", "stealth", "dark_stealth", "dark-stealth"]
     monitor_count: int = Field(ge=0, le=128)
     status: Literal["active", "paused"]
 

@@ -15,6 +15,7 @@ from pathlib import Path
 import socket
 from tempfile import NamedTemporaryFile
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -95,6 +96,7 @@ class TileClient:
         self.registry_token = registry_token
         self.tile_token = tile_token
         self.registered = False
+        self.tile_error: str | None = None
         self.os_user = getpass.getuser()
         self._last_tile: Tile | None = None
         self._identity = {"user_id": self.user_id, "display_name": self.display_name,
@@ -216,6 +218,12 @@ class TileClient:
             tile = self._fetch()
         except (OSError, HTTPException, ValueError) as exc:
             self.registered = False
+            if isinstance(exc, HTTPError):
+                self.tile_error = f"Tile request rejected (HTTP {exc.code})"
+            elif isinstance(exc, ValueError):
+                self.tile_error = "Invalid tile from server"
+            else:
+                self.tile_error = "Tile server unreachable"
             LOG.debug("Tile server unavailable: %s", exc)
             if self.offline_local:
                 try:
@@ -235,6 +243,7 @@ class TileClient:
             self._last_tile = self.cached_tile()
             return self._last_tile
 
+        self.tile_error = None
         if not self.registered:
             try:
                 self._register()

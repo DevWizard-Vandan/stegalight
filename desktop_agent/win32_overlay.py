@@ -29,6 +29,11 @@ PM_REMOVE = 1
 MONITORINFOF_PRIMARY = 1
 HGDI_ERROR = ct.c_void_p(-1).value
 TRANSIENT_DESKTOP_ERRORS = frozenset({0, 5, 87, 1400})
+LUMINANCE_GRID = (32, 18)
+SRCCOPY = 0x00CC0020
+HALFTONE = 4
+DESKTOP_READOBJECTS = 0x0001
+UOI_NAME = 2
 
 
 class DesktopUnavailableError(OSError):
@@ -82,13 +87,26 @@ class Win32:
         self._bind(self.user, "WindowFromPoint", wt.HWND, wt.POINT)
         self._bind(self.user, "GetGuiResources", wt.DWORD, wt.HANDLE, wt.DWORD)
         self._bind(self.user, "SetProcessDPIAware", wt.BOOL)
+        self._bind(self.user, "GetDC", wt.HDC, wt.HWND)
+        self._bind(self.user, "ReleaseDC", ct.c_int, wt.HWND, wt.HDC)
+        self._bind(self.user, "OpenInputDesktop", wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
+        self._bind(self.user, "GetThreadDesktop", wt.HANDLE, wt.DWORD)
+        self._bind(self.user, "CloseDesktop", wt.BOOL, wt.HANDLE)
+        self._bind(self.user, "GetUserObjectInformationW", wt.BOOL, wt.HANDLE, ct.c_int, ct.c_void_p,
+                   wt.DWORD, ct.POINTER(wt.DWORD))
         self._bind(self.gdi, "CreateCompatibleDC", wt.HDC, wt.HDC)
         self._bind(self.gdi, "CreateDIBSection", wt.HBITMAP, wt.HDC, ct.POINTER(BitmapInfo), wt.UINT,
                    ct.POINTER(ct.c_void_p), wt.HANDLE, wt.DWORD)
         self._bind(self.gdi, "SelectObject", wt.HANDLE, wt.HDC, wt.HANDLE)
         self._bind(self.gdi, "DeleteObject", wt.BOOL, wt.HANDLE)
         self._bind(self.gdi, "DeleteDC", wt.BOOL, wt.HDC)
+        self._bind(self.gdi, "SetStretchBltMode", ct.c_int, wt.HDC, ct.c_int)
+        self._bind(self.gdi, "SetBrushOrgEx", wt.BOOL, wt.HDC, ct.c_int, ct.c_int, ct.POINTER(wt.POINT))
+        self._bind(self.gdi, "StretchBlt", wt.BOOL, wt.HDC, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                   wt.HDC, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.DWORD)
+        self._bind(self.gdi, "GdiFlush", wt.BOOL)
         self._bind(self.kernel, "GetCurrentProcess", wt.HANDLE)
+        self._bind(self.kernel, "GetCurrentThreadId", wt.DWORD)
         self._bind(self.kernel, "GetModuleHandleW", wt.HMODULE, wt.LPCWSTR)
 
     @staticmethod
@@ -131,6 +149,74 @@ class Monitor:
     width: int
     height: int
     primary: bool
+
+
+def _on_input_desktop(api: Win32) -> bool:
+    user = api.user
+    active = user.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+    if not active:
+        return False
+    try:
+        current = user.GetThreadDesktop(api.kernel.GetCurrentThreadId())
+        if not current:
+            return False
+        names = [ct.create_unicode_buffer(256), ct.create_unicode_buffer(256)]
+        if not all(user.GetUserObjectInformationW(handle, UOI_NAME, name, ct.sizeof(name), None)
+                   for handle, name in zip((active, current), names)):
+            return False
+        return bool(names[0].value) and names[0].value.casefold() == names[1].value.casefold()
+    finally:
+        user.CloseDesktop(active)
+
+
+def sample_screen_luminance_grid(monitor_rect: Monitor, grid: tuple[int, int] = LUMINANCE_GRID) -> np.ndarray | None:
+    """Downsample the interactive desktop directly into a tiny in-memory luminance grid."""
+    width, height = grid
+    if not (1 <= width <= LUMINANCE_GRID[0] and 1 <= height <= LUMINANCE_GRID[1]):
+        raise ValueError("The luminance grid must fit within 32 by 18 cells")
+    api = win32()
+    if not _on_input_desktop(api):
+        return None
+    screen = api.user.GetDC(None)
+    if not screen:
+        return None
+    dc = bitmap = previous = None
+    bits = ct.c_void_p()
+    try:
+        dc = api.gdi.CreateCompatibleDC(screen)
+        if not dc:
+            return None
+        info = BitmapInfo(size=BitmapInfo.colors.offset, width=width, height=-height, planes=1, bit_count=32)
+        bitmap = api.gdi.CreateDIBSection(dc, ct.byref(info), 0, ct.byref(bits), None, 0)
+        if not bitmap or not bits:
+            return None
+        previous = api.gdi.SelectObject(dc, bitmap)
+        if not previous or previous == HGDI_ERROR:
+            return None
+        monitor = monitor_rect
+        # HALFTONE groups source pixels in GDI. Avoid CAPTUREBLT, which can
+        # explicitly include layered windows such as the watermark itself.
+        if not (api.gdi.SetStretchBltMode(dc, HALFTONE) and api.gdi.SetBrushOrgEx(dc, 0, 0, None)
+                and api.gdi.StretchBlt(dc, 0, 0, width, height, screen, monitor.left, monitor.top,
+                                       monitor.width, monitor.height, SRCCOPY) and api.gdi.GdiFlush()
+                and _on_input_desktop(api)):
+            return None
+        pixels = np.ctypeslib.as_array((ct.c_ubyte * (4 * width * height)).from_address(bits.value))
+        luma = pixels.reshape(height, width, 4) @ np.float32([.0722 / 255, .7152 / 255, .2126 / 255, 0])
+        # Blur once across cell boundaries and keep only the luminance values.
+        padded = np.pad(luma, 1, mode="edge")
+        rows = (.125 * padded[:-2] + .75 * padded[1:-1] + .125 * padded[2:])
+        return .125 * rows[:, :-2] + .75 * rows[:, 1:-1] + .125 * rows[:, 2:]
+    finally:
+        if bits:
+            ct.memset(bits, 0, 4 * width * height)
+        if previous and previous != HGDI_ERROR:
+            api.gdi.SelectObject(dc, previous)
+        if bitmap:
+            api.gdi.DeleteObject(bitmap)
+        if dc:
+            api.gdi.DeleteDC(dc)
+        api.user.ReleaseDC(None, screen)
 
 
 def enumerate_monitors(*, primary_only: bool = False) -> tuple[Monitor, ...]:

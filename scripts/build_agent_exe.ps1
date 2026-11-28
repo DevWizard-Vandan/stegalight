@@ -16,6 +16,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $build = Join-Path $root "artifacts/agent_build"
 $dist = Join-Path $root "dist"
+$staging = Join-Path $build ("stage-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $build | Out-Null
 $options = @(
     "--onefile", "--console", "--noupx",
@@ -39,8 +40,15 @@ if ($template -notmatch 'hide_console=') {
 }
 if ($template -notmatch 'hide_console="hide-early",') { throw "Could not set the bootloader console policy." }
 Set-Content -LiteralPath $spec -Value $template -Encoding utf8
-& $python -m PyInstaller --noconfirm --distpath $dist --workpath $build $spec
+& $python -m PyInstaller --noconfirm --distpath $staging --workpath $build $spec
 if ($LASTEXITCODE -ne 0) { throw "StegaLight agent build failed." }
 
+$staged = Join-Path $staging "StegaLightAgent.exe"
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+[IO.File]::Copy($staged, (Join-Path $dist "StegaLightAgent.exe"), $true)
+Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $staged)) {
+    Remove-Item -LiteralPath $staging -ErrorAction SilentlyContinue
+}
 $exe = Get-Item -LiteralPath (Join-Path $dist "StegaLightAgent.exe")
 Write-Output ("{0} ({1:N2} MB)" -f $exe.FullName, ($exe.Length / 1e6))

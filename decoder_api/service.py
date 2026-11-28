@@ -21,6 +21,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from core_crypto_ecc.payload import IST, StegaPayload, machine_name_to_id, timestamp_min_to_datetime
 from steganet_ml.model import DecodeResult, StegaNetPipeline
 
+from .display_fold import DisplayFold, MIN_GLASS_WIDTH, fold_display
 from .scale_probe import (BROADCAST_SCALES, EXTENDED_PRESENCE, EXTENDED_SCALES, FAST_SCALES, MIN_VISIBLE_TILE_SIDE,
                           fast_scale_probe, radial_scale_hints, rectified_scale_anchors, scale_schedule)
 from .screen_detector import detect_screen_quad, screen_target_size
@@ -125,6 +126,7 @@ class ScaleAttempt:
     result: DecodeResult
     scale: float
     sample: np.ndarray
+    display_fold: DisplayFold | None = None
 
     @property
     def evidence(self) -> float:
@@ -161,18 +163,20 @@ class StegaLightService:
         image = read_rgb_image(data)
         if quad_points is not None:
             rectified = rectify_screen(image, quad_points, target_size)
+            corners = np.asarray(quad_points) * [image.shape[1] - 1, image.shape[0] - 1]
+            glass_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
             working = None
             if target_size is None and rectified.shape[1] > 1024:
                 size = screen_size_at_width((rectified.shape[1], rectified.shape[0]), 1024)
                 working = rectify_screen(image, quad_points, size)
-            return self.decode_image(rectified, started=started, manual=True, working=working)
+            return self.decode_image(rectified, started=started, manual=True, working=working, glass_width=glass_width)
         if target_size is not None:
             raise ValueError("Target size requires screen corners")
         return self.decode_image(image, started=started)
 
     @torch.no_grad()
     def decode_image(self, image: np.ndarray, *, started: float | None = None, manual: bool = False,
-                     working: np.ndarray | None = None) -> dict:
+                     working: np.ndarray | None = None, glass_width: float | None = None) -> dict:
         if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
             raise ValueError("Expected an 8-bit RGB image")
         if min(image.shape[:2]) < TILE_SIZE:
@@ -180,8 +184,7 @@ class StegaLightService:
         started = time.perf_counter() if started is None else started
         primary_raster = working if working is not None else image
         hints = radial_scale_hints(primary_raster, self._color_direction)
-        primary = self._screen_scales(primary_raster, hints, preserve_tiles=True) if manual else [
-            self._attempt(scaled_sample(image, 1.), 1.)]
+        primary = [self._attempt(scaled_sample(primary_raster, 1., preserve_tiles=manual), 1.)]
         hint = next(iter(hints), None)
         best = primary[0]
         best_hint = hint
@@ -189,15 +192,30 @@ class StegaLightService:
         rectification = (primary_raster.shape[1], primary_raster.shape[0]) if manual else None
         auto_quad = None
         crops = []
+        full_display = None
+        if manual and not _accepted(best.result):
+            size = (image.shape[1], image.shape[0])
+            full_display = self._try_display_fold(image, size[0] if glass_width is None else glass_width)
+            if full_display is not None and _accepted(full_display.result):
+                return self._verdict(full_display, started, mode, auto_quad, rectification=size)
+            primary = self._screen_scales(primary_raster, hints, preserve_tiles=True, initial=best)
+            best = primary[0]
         if not _accepted(best.result) and not manual:
             screen = detect_screen_quad(image)
             if screen is not None:
                 auto_quad = screen.points
+                corners = np.asarray(auto_quad) * [image.shape[1] - 1, image.shape[0] - 1]
+                observed_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
+                native = rectify_screen(image, auto_quad, screen.target_size)
+                full_display = self._try_display_fold(native, observed_width)
+                if full_display is not None and _accepted(full_display.result):
+                    return self._verdict(full_display, started, "auto_screen", auto_quad,
+                                         rectification=screen.target_size)
                 sizes = [screen.target_size]
                 if screen.target_size[0] > 1024:
                     sizes.insert(0, screen_size_at_width(screen.target_size, 1024))
                 for size in sizes:
-                    raster = rectify_screen(image, screen.points, size)
+                    raster = native if size == screen.target_size else rectify_screen(image, auto_quad, size)
                     cropped_hints = radial_scale_hints(raster, self._color_direction)
                     cropped = self._screen_scales(raster, cropped_hints, preserve_tiles=True)
                     cropped_hint = next(iter(cropped_hints), None)
@@ -242,8 +260,22 @@ class StegaLightService:
             candidate = self._recover(attempts, path_hint)
             if _accepted(candidate.result) or candidate.evidence > best.evidence:
                 best, best_hint, mode, rectification = candidate, path_hint, path_mode, size
-        return self._verdict(best, started, mode, auto_quad, scale_hint=best_hint,
-                             rectification=rectification)
+        return self._verdict(best, started, mode, auto_quad, scale_hint=best_hint, rectification=rectification,
+                             display_attempt=full_display)
+
+    def _try_display_fold(self, raster: np.ndarray, observed_width: float) -> ScaleAttempt | None:
+        height, width = raster.shape[:2]
+        if min(observed_width, width) < MIN_GLASS_WIDTH or height < 384:
+            return None
+        if width > 2048 or height > 1280:
+            scale = min(2048 / width, 1280 / height)
+            raster = cv2.resize(raster, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
+        if raster.shape[1] < MIN_GLASS_WIDTH or raster.shape[0] < 384:
+            return None
+        hints = radial_scale_hints(raster, self._color_direction)
+        with self._model_lock:
+            fold = fold_display(self.pipeline, raster, self.device, hints)
+        return ScaleAttempt(fold.result, fold.scale * raster.shape[1] / width, raster, fold)
 
     def _screen_scales(self, image: np.ndarray, hints: tuple[float, ...], *, preserve_tiles: bool = False,
                        extended: bool = False, initial: ScaleAttempt | None = None) -> list[ScaleAttempt]:
@@ -342,14 +374,31 @@ class StegaLightService:
 
     def _verdict(self, attempt: ScaleAttempt, started: float, crop_mode: str, auto_quad: list[list[float]] | None,
                  diagnostic_field: np.ndarray | None = None, *, scale_hint: float | None = None,
-                 rectification: tuple[int, int] | None = None) -> dict:
+                 rectification: tuple[int, int] | None = None, display_attempt: ScaleAttempt | None = None) -> dict:
         result, scale, sample = attempt.result, attempt.scale, attempt.sample
         detected = _accepted(result)
         payload = result.decoded_payload if detected else None
+        if attempt.display_fold is not None:
+            diagnostic_field = attempt.display_fold.field
+            display_attempt = attempt
         heatmap = (diagnostic_png(diagnostic_field) if diagnostic_field is not None
                    else self._diagnostic_heatmap(sample, result))
         period_scale = scale if detected else scale_hint
         period = round(TILE_SIZE / period_scale, 2) if period_scale else None
+        display_metrics = None
+        if display_attempt is not None:
+            fold = display_attempt.display_fold
+            display_metrics = {
+                "tiles_folded": fold.tiles,
+                "tile_equivalents": round(fold.tile_equivalents, 3),
+                "denoise_ms": round(fold.denoise_ms, 1),
+                "pilot_zscore": fold.result.pilot_zscore,
+                "in_band_ratio": fold.result.in_band_ratio,
+                "presence_probability": fold.result.presence_probability,
+                "hamming_distance": fold.result.ecc_hamming_distance,
+                "candidate_scale": display_attempt.scale,
+                "raster_size_px": display_attempt.sample.shape[:2][::-1],
+            }
         return {
             "detected": detected,
             "crop_mode": crop_mode,
@@ -376,6 +425,7 @@ class StegaLightService:
                 "processing_ms": round((time.perf_counter() - started) * 1000, 1),
                 "device": self.device_label,
                 "decoder_mode": "single-tile" if min(sample.shape[:2]) == TILE_SIZE else "multi-tile",
+                "display_fold": display_metrics,
             },
             "residual_heatmap_b64": base64.b64encode(heatmap).decode("ascii"),
         }

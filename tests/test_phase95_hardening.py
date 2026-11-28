@@ -8,10 +8,12 @@ import json
 from pathlib import Path
 from queue import Queue
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -23,7 +25,7 @@ from decoder_api.app import create_app
 from decoder_api.crypto_tenant import (
     SEAL, pack_authenticated_payload, resolve_tenant_minute, tile_shift, unpack_authenticated_payload,
 )
-from desktop_agent.agent import TileClient
+from desktop_agent.agent import Tile, TileClient
 from desktop_agent.compositor import compose_overlay, premultiplied_tile, simulate_dwm_composite
 from desktop_agent.watchdog import supervise
 from run_desktop_agent import DesktopAgent, Settings, parse_agent_args
@@ -282,3 +284,31 @@ def test_rebuilt_exe_self_test_and_zero_pytorch():
     assert "desktop_agent.watchdog" in names
     completed = subprocess.run([str(executable), "--self-test"], capture_output=True, timeout=50)
     assert completed.returncode == 0 and b"1920" in completed.stderr and b"1200" in completed.stderr, completed
+
+
+def test_packaged_agent_explains_missing_local_config(tmp_path):
+    executable = Path(__file__).resolve().parents[1] / "dist" / "StegaLightAgent.exe"
+    standalone = tmp_path / executable.name
+    shutil.copyfile(executable, standalone)
+    completed = subprocess.run([str(standalone)], capture_output=True, timeout=50)
+    assert completed.returncode == 2, completed
+    assert b"stegalight_agent.json next to the executable" in completed.stderr
+    assert b"--user-id" in completed.stderr and b"Traceback" not in completed.stderr
+
+
+def test_desktop_agent_reports_rejected_tile_request(tmp_path, monkeypatch):
+    endpoint = TileClient("https://agent.example", 4829, cache_path=tmp_path / "tile.bin")
+    runner = DesktopAgent(endpoint, Settings(1., 2., "standard", False), primary_only=True, cli_only=True)
+
+    def rejected():
+        raise HTTPError(endpoint.server, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(endpoint, "_fetch", rejected)
+    assert endpoint.get_tile() is None
+    assert "Waiting for tile (Tile request rejected (HTTP 401))" in runner.status()
+
+    tile = Tile(np.zeros((256, 256, 3), dtype=np.float32), MINUTE, "server")
+    monkeypatch.setattr(endpoint, "_fetch", lambda: tile)
+    monkeypatch.setattr(endpoint, "_register", lambda: None)
+    assert endpoint.get_tile() is tile
+    assert endpoint.tile_error is None

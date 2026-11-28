@@ -264,6 +264,57 @@ def _line_quad(thumbnail: np.ndarray, gray: np.ndarray, *, weak_horizontal: bool
     return None if best is None else best[1]
 
 
+def _dark_glass_quad(rgb: np.ndarray, outline: np.ndarray) -> np.ndarray | None:
+    """Fit four glass edges through weak bezel steps and disagreeing strips."""
+    height, width = rgb.shape[:2]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    core = outline.mean(0) + .78 * (outline - outline.mean(0))
+    mask = cv2.fillConvexPoly(np.zeros_like(gray), np.rint(core).astype(np.int32), 1)
+    if np.percentile(gray[mask != 0], 60) > 121:
+        return None
+    radius = round(.045 * min(width, height))
+    t = np.linspace(.06, .94, 72)
+    offsets = np.arange(-radius, radius + 1)
+    end_offsets = np.arange(-radius + 2, radius - 1)
+    guesses = np.rint((1 - t) * end_offsets[:, None, None] + t * end_offsets[None, :, None]).astype(int)
+    rows = np.arange(len(t))
+    lines = []
+    for start, end in zip(outline, np.roll(outline, -1, axis=0)):
+        tangent = end - start
+        normal = np.array([-tangent[1], tangent[0]]) / np.linalg.norm(tangent)
+        rays = start + t[:, None, None] * tangent + offsets[None, :, None] * normal
+        strips = cv2.remap(rgb, rays[:, :, 0].astype(np.float32), rays[:, :, 1].astype(np.float32),
+                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        luma = strips @ np.float32([.299, .587, .114])
+        chroma = strips[:, :, 2] - luma
+        luma = cv2.GaussianBlur(luma, (5, 1), 0)
+        chroma = cv2.GaussianBlur(chroma, (5, 1), 0)
+        step = np.clip(luma[:, 4:] - luma[:, :-4], 0, 12) + 1.5 * (chroma[:, 4:] - chroma[:, :-4])
+        step = np.where((luma[:, :-4] < 76) & (luma[:, 4:] < 145), step, 0)
+        scores = np.clip(step[rows, guesses + radius - 2], 0, 24)
+        support = (scores > 5).mean(-1)
+        rank = scores.mean(-1) + 10 * support
+        i, j = np.unravel_index(rank.argmax(), rank.shape)
+        if support[i, j] < .61:
+            return None
+        # Refine integer-offset endpoints from locally supported edge centers.
+        expected = guesses[i, j]
+        local = np.clip(expected[:, None] + np.arange(-2, 3), end_offsets[0], end_offsets[-1])
+        contrast = step[rows[:, None], local + radius - 2]
+        peak = contrast.argmax(1)
+        trusted = contrast[rows, peak] > 5
+        slope, shift = np.polyfit(t[trusted], local[rows, peak][trusted], 1)
+        lines.append(np.cross([*(start + shift * normal), 1], [*(end + (shift + slope) * normal), 1]))
+    intersections = np.cross(np.roll(lines, 1, axis=0), lines)
+    if np.any(np.abs(intersections[:, 2]) < 1e-5):
+        return None
+    quad = np.float32(intersections[:, :2] / intersections[:, 2:])
+    if (np.any(quad < 1) or np.any(quad > [width - 2, height - 2]) or _screen_shape(quad) is None
+            or not .88 <= cv2.contourArea(quad) / cv2.contourArea(outline) <= 1.20):
+        return None
+    return quad
+
+
 def detect_screen_quad(rgb_uint8: np.ndarray, *, trim_bezel: bool = True) -> DetectedScreenQuad | None:
     """Rank bright faces and closed bezel boundaries, regardless of polarity."""
     height, width = rgb_uint8.shape[:2]
@@ -317,11 +368,28 @@ def detect_screen_quad(rgb_uint8: np.ndarray, *, trim_bezel: bool = True) -> Det
         if outline is not None and (quad is None or cv2.contourArea(outline) > 1.35 * cv2.contourArea(quad)):
             quad, line_outline = outline, True
     if quad is None:
-        return None
+        opponent = thumbnail[:, :, 2].astype(np.float32) - gray
+        enhanced = np.clip(96 + 4 * opponent, 0, 255).astype(np.uint8)
+        outline = _line_quad(thumbnail, cv2.GaussianBlur(enhanced, (5, 5), 0), weak_horizontal=True,
+                             prefer_display_aspect=True)
+        quad = None if outline is None else _dark_glass_quad(thumbnail, outline)
+        if quad is None or _close_up_boundary(maps[2], quad):
+            return None
+        shape = _screen_shape(quad)
+        normalized = quad / [w - 1, h - 1]
+        return DetectedScreenQuad(normalized.tolist(), screen_target_size(normalized * [width - 1, height - 1],
+                                                                           shape[0]))
     if _close_up_boundary(maps[2], quad):
         return None
     if trim_bezel:
-        quad = refine_active_display_quad(gray, quad, line_outline=line_outline)
+        inset = refine_active_display_quad(gray, quad, line_outline=line_outline)
+        # A supported deep inset can be the display edge above a laptop's
+        # thick chin. Keep it ahead of the near-outline dark-edge fit.
+        if cv2.contourArea(inset) >= .90 * cv2.contourArea(quad):
+            dark_glass = _dark_glass_quad(thumbnail, quad)
+            if dark_glass is not None:
+                inset = dark_glass
+        quad = inset
     aspect, _ = _screen_shape(quad)
     normalized = quad / [w - 1, h - 1]
     return DetectedScreenQuad(normalized.tolist(), screen_target_size(normalized * [width - 1, height - 1], aspect))

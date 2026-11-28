@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import logging
 import math
@@ -14,20 +15,39 @@ import threading
 import time
 import webbrowser
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from desktop_agent.agent import CHECKPOINT, TileClient, load_agent_config
-from desktop_agent.compositor import PROFILES as PROFILE_NAMES, premultiplied_tile, tile_to_monitor
+from desktop_agent.compositor import PROFILES as PROFILE_NAMES, compose_overlay, premultiplied_tile, tile_to_monitor
 from desktop_agent.watchdog import background_reporter, supervise, worker_command
 from desktop_agent.win32_overlay import (
-    DesktopUnavailableError, OverlayController, enable_dpi_awareness, pump_messages, self_test,
+    DesktopUnavailableError, OverlayController, enable_dpi_awareness, pump_messages, sample_screen_luminance_grid,
+    self_test,
 )
 
 LOG = logging.getLogger("StegaLight")
 STRENGTHS = ((.7, "0.7× (Ultra-Stealth)"), (.75, "0.75× (Dark-App Stealth)"), (1., "1.0× (Default)"),
              (1.5, "1.5× (Office Glare)"), (2.5, "2.5× (Calibration)"))
 SCALES = ((2., "2× Broadcast (512 px)"), (1., "1× Fine-Crop (256 px)"))
-PROFILES = (("standard", "Standard"), ("stealth", "Stealth (Blue-Dominant)"), ("dark_stealth", "Dark Stealth"))
+PROFILES = (("adaptive", "Adaptive"), ("standard", "Standard"), ("stealth", "Stealth (Blue-Dominant)"),
+            ("dark_stealth", "Dark Stealth"))
+
+
+class AgentArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # Explorer starts the one-file executable with its own hidden console.
+        # Keep CLI, redirected output, and supervised workers non-interactive.
+        if (sys.platform == "win32" and getattr(sys, "frozen", False) and sys.stderr.isatty()
+                and not {"--cli-only", "--managed", "--watchdog", "--worker"}.intersection(sys.argv[1:])):
+            import ctypes
+            from ctypes import wintypes
+
+            processes = (wintypes.DWORD * 3)()
+            count = ctypes.windll.kernel32.GetConsoleProcessList(processes, len(processes))
+            if 0 < count <= 2:
+                ctypes.windll.user32.MessageBoxW(None, message, "StegaLight Desktop startup", 0x10)
+        super().error(message)
 
 
 @dataclass(frozen=True)
@@ -63,6 +83,8 @@ class DesktopAgent:
             state = "Paused"
         elif self.tile is None:
             state = "Waiting for tile"
+            if self.client.tile_error:
+                state += f" ({self.client.tile_error})"
         elif not self.overlay.windows:
             state = "Waiting for monitor"
         elif self.tile.source == "cached":
@@ -205,8 +227,12 @@ class DesktopAgent:
         enable_dpi_awareness()
         self.tile = self.client.cached_tile()
         buffers = {}
+        luminance = {}
+        sampler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="StegaLight luminance")
+        pending_sample = None
+        sample_layout = None
         polarity = 0
-        next_watchdog = next_frame = 0.0
+        next_watchdog = next_frame = next_sample = 0.0
         previous_status = None
         desktop_unavailable = False
         try:
@@ -223,19 +249,52 @@ class DesktopAgent:
                         for window in self.overlay.windows.values():
                             window.reaffirm_topmost()
                     settings = self.settings
+                    active = settings.enabled and self.tile is not None and self.overlay.windows
+                    if pending_sample is not None and pending_sample.done():
+                        samples = pending_sample.result()
+                        pending_sample = None
+                    else:
+                        samples = None
+                    if active and settings.profile == "adaptive" and settings.strength > 0:
+                        if samples is not None and sample_layout == tuple(self.overlay.windows):
+                            if samples.keys() != luminance.keys() or any(
+                                (grid is None) != (luminance[monitor] is None)
+                                or (grid is not None and luminance[monitor] is not None and
+                                    np.max(np.abs(grid - luminance[monitor])) >= .025)
+                                for monitor, grid in samples.items()
+                            ):
+                                luminance = samples
+                                dirty = True
+                        if now >= next_sample and pending_sample is None:
+                            next_sample = now + 2
+                            sample_layout = tuple(self.overlay.windows)
+                            pending_sample = sampler.submit(_sample_monitors, sample_layout)
+                    else:
+                        luminance.clear()
+                        sample_layout = None
                     if dirty or (desktop_unavailable and self.overlay.windows):
                         buffers.clear()
-                        if settings.enabled and self.tile is not None and self.overlay.windows:
+                        if active:
                             residual = self.tile.residual
                             options = {"strength": settings.strength, "tile_scale": settings.tile_scale,
                                        "profile": settings.profile}
-                            positive = premultiplied_tile(residual, **options)
-                            negative = premultiplied_tile(-residual, **options) if settings.temporal else None
+                            adaptive = settings.profile == "adaptive"
+                            if not adaptive:
+                                positive = premultiplied_tile(residual, **options)
+                                negative = premultiplied_tile(-residual, **options) if settings.temporal else None
                             for monitor, window in self.overlay.windows.items():
-                                pixels = tile_to_monitor(positive, monitor.width, monitor.height)
+                                size = (monitor.width, monitor.height)
+                                if adaptive:
+                                    grid = luminance.get(monitor)
+                                    pixels = compose_overlay(residual, *size, **options, luminance_grid=grid)
+                                    if settings.temporal:
+                                        buffers[monitor] = (pixels, compose_overlay(-residual, *size, **options,
+                                                                                   luminance_grid=grid))
+                                else:
+                                    pixels = tile_to_monitor(positive, *size)
+                                    if negative is not None:
+                                        buffers[monitor] = (pixels, tile_to_monitor(negative, *size))
                                 window.update(pixels)
-                                if negative is not None:
-                                    buffers[monitor] = (pixels, tile_to_monitor(negative, monitor.width, monitor.height))
                             polarity, next_frame = 0, time.monotonic() + 1 / 60
                             del pixels
                             if desktop_unavailable:
@@ -254,6 +313,8 @@ class DesktopAgent:
                 except DesktopUnavailableError as exc:
                     self.overlay.close()
                     buffers.clear()
+                    luminance.clear()
+                    sample_layout = None
                     if not desktop_unavailable:
                         LOG.warning("Desktop surface temporarily unavailable; waiting to restore overlay: %s", exc)
                     desktop_unavailable = True
@@ -276,6 +337,7 @@ class DesktopAgent:
         finally:
             self.stop.set()
             self.heartbeat_ready.set()
+            sampler.shutdown(wait=False, cancel_futures=True)
             self.overlay.close()
             tray = self.tray
             if tray is not None:
@@ -284,8 +346,12 @@ class DesktopAgent:
                 self.tray_thread.join(timeout=1)
 
 
+def _sample_monitors(monitors):
+    return {monitor: sample_screen_luminance_grid(monitor) for monitor in monitors}
+
+
 def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None = None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = AgentArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Path to a StegaLight JSON configuration file")
     parser.add_argument("--server", default="http://127.0.0.1:8000")
     parser.add_argument("--registry-token", default=os.getenv("STEGALIGHT_REGISTRY_TOKEN"))
@@ -294,8 +360,8 @@ def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None =
     parser.add_argument("--machine")
     parser.add_argument("--display-name")
     parser.add_argument("--strength", type=float, default=1.0)
-    parser.add_argument("--tile-scale", type=float, choices=(1., 2.), default=2.)
-    parser.add_argument("--profile", choices=PROFILE_NAMES, default="standard")
+    parser.add_argument("--tile-scale", type=float, choices=(1., 2.), default=1.)
+    parser.add_argument("--profile", choices=PROFILE_NAMES, default="adaptive")
     parser.add_argument("--primary-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--temporal", action="store_true", help="Alternate polarity at a best-effort 60 Hz")
     parser.add_argument("--cli-only", action="store_true")
@@ -324,7 +390,7 @@ def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None =
             parser.error(f"Could not load {path}: {exc}")
     args = parser.parse_args(argv)
     if args.tile_scale not in (1., 2.) or args.profile not in PROFILE_NAMES:
-        parser.error("Tile scale must be 1 or 2 and profile must be standard, stealth, or dark-stealth")
+        parser.error("Tile scale must be 1 or 2 and profile must be adaptive, standard, stealth, or dark-stealth")
     args.profile = args.profile.replace("-", "_")
     if not math.isfinite(args.strength) or not 0 <= args.strength <= 10:
         parser.error("--strength must be between 0 and 10")
@@ -351,7 +417,8 @@ def main() -> int:
                      display.left, display.top)
         return 0
     if args.user_id is None:
-        parser.error("--user-id is required")
+        parser.error("No user ID is configured. Set user_id and server_url in stegalight_agent.json next to "
+                     "the executable, or launch from PowerShell with --user-id.")
     if args.offline_local and getattr(sys, "frozen", False):
         parser.error("The standalone agent uses the cached server tile when offline")
     if args.offline_local and args.tile_token:

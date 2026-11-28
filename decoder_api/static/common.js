@@ -71,6 +71,12 @@ function renderVerdict(container, result, captureUrl) {
     'Estimated tile period': metrics.estimated_tile_period_px == null ? '-' : `${metrics.estimated_tile_period_px.toFixed(1)} px`,
     'Rectified size': metrics.rectification_size_px?.join(' × ') ?? '-',
     'Decoder': metrics.decoder_mode,
+    ...(metrics.display_fold == null ? {} : {
+      'Full-display raster': metrics.display_fold.raster_size_px.join(' × '),
+      'Folded blocks': `${metrics.display_fold.tiles_folded} (${metrics.display_fold.tile_equivalents.toFixed(2)} tile equivalents)`,
+      'Fold Pilot Z-score': metrics.display_fold.pilot_zscore.toFixed(2),
+      'Fold in-band ratio': metrics.display_fold.in_band_ratio.toFixed(2),
+    }),
     ...(result.frames_sampled === undefined ? {} : {
       'Frames sampled': result.frames_sampled,
       'Frames registered': result.frames_registered,

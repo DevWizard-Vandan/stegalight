@@ -5,8 +5,8 @@
   "user_id": 4829,
   "machine_name": "FINANCE-WS-01",
   "strength": 1.0,
-  "tile_scale": 2.0,
-  "profile": "standard",
+  "tile_scale": 1.0,
+  "profile": "adaptive",
   "primary_only": false,
   "managed": false,
   "watchdog": false

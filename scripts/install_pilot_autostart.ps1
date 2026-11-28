@@ -29,13 +29,13 @@ $strength = if ($null -ne $settings.strength) { [double]$settings.strength } els
 if ($strength -lt 0.5 -or $strength -gt 10.0) {
     throw 'Managed pilot configuration requires strength between 0.5 and 10.0.'
 }
-$tileScale = if ($null -ne $settings.tile_scale) { [double]$settings.tile_scale } else { 2.0 }
+$tileScale = if ($null -ne $settings.tile_scale) { [double]$settings.tile_scale } else { 1.0 }
 if ($tileScale -notin @(1.0, 2.0)) {
     throw 'Agent configuration tile_scale must be 1 or 2.'
 }
-$profile = if ($settings.profile) { [string]$settings.profile } else { 'standard' }
-if ($profile -notin @('standard', 'stealth', 'dark_stealth', 'dark-stealth')) {
-    throw 'Agent configuration profile must be standard, stealth, dark_stealth, or dark-stealth.'
+$profile = if ($settings.profile) { [string]$settings.profile } else { 'adaptive' }
+if ($profile -notin @('adaptive', 'standard', 'stealth', 'dark_stealth', 'dark-stealth')) {
+    throw 'Agent configuration profile must be adaptive, standard, stealth, dark_stealth, or dark-stealth.'
 }
 New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
 $directory = (Get-Item -LiteralPath $InstallPath).FullName
