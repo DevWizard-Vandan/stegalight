@@ -11,6 +11,18 @@ class IdentityCollision(ValueError):
     """Two hostnames encode to the same machine ID for one user."""
 
 
+def open_sqlite(path: Path, *, timeout: float = 15.0, write: bool = False) -> sqlite3.Connection:
+    """Open SQLite with a unified busy timeout and WAL concurrency mode."""
+    connection = sqlite3.connect(path, timeout=timeout)
+    connection.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    if write:
+        mode = connection.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+    return connection
+
+
 def ensure_directory(connection: sqlite3.Connection) -> None:
     connection.execute("""
         CREATE TABLE IF NOT EXISTS desktop_identity (
@@ -44,7 +56,7 @@ class DesktopRegistry:
     def register(self, user_id: int, display_name: str, machine_name: str, *, replace_display_name: bool = True,
                  tenant: bool = False) -> int:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as connection, connection:
+        with closing(open_sqlite(self.path, write=True)) as connection, connection:
             ensure_directory(connection)
             if tenant:
                 connection.execute("BEGIN IMMEDIATE")
@@ -62,7 +74,7 @@ class DesktopRegistry:
         payload = verdict.get("payload")
         if payload is None or not self.path.is_file():
             return verdict
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(open_sqlite(self.path)) as connection:
             # Registration creates the schema on first use. A concurrent first write
             # may have opened the file without creating the table yet.
             if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'desktop_identity'").fetchone() is None:
@@ -79,7 +91,7 @@ class DesktopRegistry:
         """Resolve a truncated machine ID only when the registered identity is unambiguous."""
         if not self.path.is_file():
             return None
-        with closing(sqlite3.connect(self.path)) as connection:
+        with closing(open_sqlite(self.path)) as connection:
             if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'desktop_identity'").fetchone() is None:
                 return None
             rows = connection.execute("""

@@ -204,6 +204,17 @@
       if (id === selection) {
         statusText($('decode-status'), error.message, true);
         statusText($('upload-status'), image ? '' : error.message, true);
+        if (error.status === 401) {
+          const prompt = node('article', undefined, 'verdict');
+          prompt.append(node('h3', 'Admin sign-in required'),
+            node('p', 'Sign in with the pilot admin key to run forensic decoding.'));
+          const actions = node('div', undefined, 'actions');
+          const link = node('a', 'Sign in to decode captures', 'button');
+          link.href = '/admin?next=/verify-leak';
+          actions.append(link);
+          prompt.append(actions);
+          $('verdict').replaceChildren(prompt);
+        }
       }
     } finally {
       if (request === controller) {

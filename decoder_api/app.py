@@ -40,6 +40,73 @@ SDK = STATIC.parents[1] / "web_sdk" / "stegalight-sdk.js"
 IMAGE_LIMIT = 20 * 1024 * 1024
 BURST_LIMIT = 48 * 1024 * 1024
 MAX_FRAME_UPLOADS = 80
+MULTIPART_OVERHEAD = 1024 * 1024
+UPLOAD_BODY_LIMITS = {
+    "/api/decode": IMAGE_LIMIT + MULTIPART_OVERHEAD,
+    "/api/decode-video": MAX_VIDEO_BYTES + MULTIPART_OVERHEAD,
+    "/api/cinema/simulate-leak": MAX_VIDEO_BYTES + MULTIPART_OVERHEAD,
+    "/api/optibridge/decode": BURST_LIMIT + 2 * MULTIPART_OVERHEAD,
+}
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class _UploadSizeLimitMiddleware:
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+        limit = UPLOAD_BODY_LIMITS.get(scope.get("path", ""))
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope.get("headers", ()):
+            if name == b"content-length":
+                try:
+                    length = int(value)
+                except ValueError:
+                    response = JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
+                    await response(scope, receive, send)
+                    return
+                if length > limit:
+                    response = JSONResponse({"detail": "Upload exceeds the size limit"}, status_code=413)
+                    await response(scope, receive, send)
+                    return
+                break
+        received = 0
+        too_large = False
+        response_started = False
+
+        async def tracked_send(message) -> None:
+            nonlocal response_started
+            if too_large:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def limited_receive():
+            nonlocal received, too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    too_large = True
+                    raise _BodyTooLarge()
+            return message
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            pass
+        if too_large and not response_started:
+            response = JSONResponse({"detail": "Upload exceeds the size limit"}, status_code=413)
+            await response(scope, receive, send)
 
 
 class CropOptions(BaseModel):
@@ -99,6 +166,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
     origins = [origin.strip() for origin in os.getenv("STEGALIGHT_ALLOWED_ORIGINS", "").split(",") if origin.strip()]
     if origins:
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET"])
+    app.add_middleware(_UploadSizeLimitMiddleware)
     install_admin(app, store, registry, admin_key, tenant_key, webhooks)
 
     @app.get("/", include_in_schema=False)
@@ -261,15 +329,19 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
         investigator_note: Annotated[str | None, Form(max_length=1000)] = None,
         source_channel: Annotated[str | None, Form(max_length=80)] = None,
     ) -> dict:
+        request.app.state.require_admin(request)
         received = datetime.now(UTC)
         crop = _crop_options(quad_points, target_size)
-        content = _read_upload(file, IMAGE_LIMIT)
         try:
-            result = request.app.state.service.decode_uploaded_image(content, crop.quad_points, crop.target_size)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        return record_confirmed(video_pipeline.label_cinema_payload(result), content, file, "image", received,
-                                investigator_note, source_channel)
+            content = _read_upload(file, IMAGE_LIMIT)
+            try:
+                result = request.app.state.service.decode_uploaded_image(content, crop.quad_points, crop.target_size)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return record_confirmed(video_pipeline.label_cinema_payload(result), content, file, "image", received,
+                                    investigator_note, source_channel)
+        finally:
+            file.file.close()
 
     @app.post('/api/decode-video')
     def decode_video(
@@ -278,15 +350,19 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
         investigator_note: Annotated[str | None, Form(max_length=1000)] = None,
         source_channel: Annotated[str | None, Form(max_length=80)] = None,
     ) -> dict:
+        request.app.state.require_admin(request)
         received = datetime.now(UTC)
         crop = _crop_options(quad_points, target_size)
-        content = _read_upload(file, MAX_VIDEO_BYTES)
         try:
-            result = video_pipeline.decode_leaked_video(content, request.app.state.service,
-                                                       crop.quad_points, crop.target_size)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        return record_confirmed(result, content, file, "video", received, investigator_note, source_channel)
+            content = _read_upload(file, MAX_VIDEO_BYTES)
+            try:
+                result = video_pipeline.decode_leaked_video(content, request.app.state.service,
+                                                           crop.quad_points, crop.target_size)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return record_confirmed(result, content, file, "video", received, investigator_note, source_channel)
+        finally:
+            file.file.close()
 
     @app.post('/api/cinema/simulate-leak')
     def cinema_leak(
@@ -315,6 +391,9 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from exc
+        finally:
+            if file is not None:
+                file.file.close()
         return JSONResponse({'quality': video.quality, 'clip_b64': base64.b64encode(video.content).decode('ascii'),
                              'verdict': result}, headers={'Cache-Control': 'no-store'})
 
@@ -356,6 +435,11 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
             return optibridge.decode_optical_burst(images())
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        finally:
+            if video is not None:
+                video.file.close()
+            for upload in files or ():
+                upload.file.close()
 
     @app.websocket('/api/optibridge/live')
     async def live_bridge(socket: WebSocket) -> None:

@@ -1,11 +1,19 @@
 [CmdletBinding()]
 param(
-    [string]$InstallPath = (Join-Path $env:LOCALAPPDATA 'StegaLight'),
+    [string]$InstallPath = '',
     [string]$TaskName = 'StegaLight Enterprise Protection',
     [switch]$KeepFiles
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $InstallPath) {
+    $programFilesPath = Join-Path $env:ProgramFiles 'StegaLight'
+    if (Test-Path -LiteralPath (Join-Path $programFilesPath 'StegaLightAgent.exe') -PathType Leaf) {
+        $InstallPath = $programFilesPath
+    } else {
+        $InstallPath = Join-Path $env:LOCALAPPDATA 'StegaLight'
+    }
+}
 $task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
 if (-not $task) { return }
 $directory = [IO.Path]::GetFullPath($InstallPath)

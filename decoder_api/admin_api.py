@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 from html import escape
 import hmac
+import logging
+import math
+import os
 import re
 import secrets
+import threading
 import time
 from typing import Annotated, Literal
 from urllib.parse import urlencode
@@ -21,13 +26,93 @@ from .crypto_tenant import SEAL, seat_token
 from .registry import DesktopRegistry, IdentityCollision
 from .siem_webhook import WebhookDispatcher
 
+LOG = logging.getLogger(__name__)
 CHECKPOINT_SHA256 = "f90903093bb318e1bf84ed26a5f234ff9a2956620e2de98b14a70a1dc13637e6"
 ADMIN_PREFIX = "/api/admin"
 COOKIE = "stegalight_admin"
 SESSION_SECONDS = 8 * 3600
+MAX_AUTH_FAILURES = 5
+AUTH_WINDOW_SECONDS = 60.0
+AUTH_BASE_LOCKOUT_SECONDS = 30.0
+AUTH_MAX_LOCKOUT_SECONDS = 480.0
 CASE_PATTERN = re.compile(r"SL-[0-9]{8}-[0-9]{4,}")
 PRIVATE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                    "X-Content-Type-Options": "nosniff"}
+
+
+class _AuthRateLimiter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, tuple[deque[float], int, float]] = {}
+
+    def retry_after(self, client_ip: str) -> int | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._records.get(client_ip)
+            if entry is None:
+                return None
+            failures, strikes, blocked_until = entry
+            while failures and now - failures[0] > AUTH_WINDOW_SECONDS:
+                failures.popleft()
+            if now < blocked_until:
+                return max(1, math.ceil(blocked_until - now))
+            if not failures and strikes == 0:
+                self._records.pop(client_ip, None)
+            return None
+
+    def record_failure(self, client_ip: str) -> int | None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._records) > 4096 and client_ip not in self._records:
+                stale = [ip for ip, (f, _, until) in self._records.items() if not f and now >= until]
+                for ip in stale:
+                    self._records.pop(ip, None)
+            failures, strikes, blocked_until = self._records.get(client_ip, (deque(), 0, 0.0))
+            while failures and now - failures[0] > AUTH_WINDOW_SECONDS:
+                failures.popleft()
+            failures.append(now)
+            if len(failures) >= MAX_AUTH_FAILURES:
+                strikes += 1
+                duration = min(AUTH_MAX_LOCKOUT_SECONDS, AUTH_BASE_LOCKOUT_SECONDS * (2 ** (strikes - 1)))
+                blocked_until = max(blocked_until, now + duration)
+                failures.clear()
+                self._records[client_ip] = (failures, strikes, blocked_until)
+                return max(1, math.ceil(blocked_until - now))
+            self._records[client_ip] = (failures, strikes, blocked_until)
+            return None
+
+    def reset(self, client_ip: str) -> None:
+        with self._lock:
+            self._records.pop(client_ip, None)
+
+
+def _trusted_proxies() -> set[str]:
+    raw = os.getenv("STEGALIGHT_FORWARDED_ALLOW_IPS", "127.0.0.1,::1")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _request_scheme(request: Request) -> str:
+    if request.url.scheme == "https" or os.getenv("STEGALIGHT_FORCE_HTTPS") == "1":
+        return "https"
+    trusted = _trusted_proxies()
+    client_host = request.client.host if request.client else ""
+    if "*" in trusted or client_host in trusted:
+        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if forwarded in ("http", "https"):
+            return forwarded
+    return request.url.scheme
+
+
+def _client_ip(request: Request) -> str:
+    client_host = request.client.host if request.client else "unknown"
+    trusted = _trusted_proxies()
+    if "*" in trusted or client_host in trusted:
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+            if hops:
+                return hops[-1]
+    return client_host
 
 
 class DesktopIdentity(BaseModel):
@@ -102,6 +187,7 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
                   tenant_key: bytes, webhooks: WebhookDispatcher) -> None:
     router = APIRouter(prefix=ADMIN_PREFIX)
     secret = key.encode()
+    limiter = _AuthRateLimiter()
 
     def signature(value: str) -> str:
         return hmac.digest(secret, b"stegalight/admin/session/v1/" + value.encode(), "sha256").hex()
@@ -116,17 +202,70 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
                     and int(expiry) > time.time() and hmac.compare_digest(
                         digest.encode(), signature(f"{expiry}.{nonce}").encode()))
 
+    def require_admin(request: Request) -> None:
+        if not key and not tenant_key:
+            return
+        if tenant_key and not key:
+            raise HTTPException(403, "Set STEGALIGHT_ADMIN_KEY to decode tenant-sealed media")
+        client_ip = _client_ip(request)
+        if request.headers.get("authorization"):
+            retry_after = limiter.retry_after(client_ip)
+            if retry_after is not None:
+                raise HTTPException(429, "Too many failed authentication attempts",
+                                    headers={"Retry-After": str(retry_after)})
+            if valid_bearer(request, key):
+                limiter.reset(client_ip)
+                return
+            retry_after = limiter.record_failure(client_ip)
+            LOG.warning("Rejected admin bearer auth from %s on %s", client_ip, request.url.path)
+            if retry_after is not None:
+                raise HTTPException(429, "Too many failed authentication attempts",
+                                    headers={"Retry-After": str(retry_after)})
+            raise HTTPException(401, "Admin authentication required", headers={"WWW-Authenticate": "Bearer"})
+        if valid_session(request):
+            return
+        raise HTTPException(401, "Admin authentication required", headers={"WWW-Authenticate": "Bearer"})
+
+    app.state.require_admin = require_admin
+
     @app.middleware("http")
     async def admin_access(request: Request, call_next):
         path = request.url.path
         if not path.startswith(f"{ADMIN_PREFIX}/"):
             return await call_next(request)
-        if key and not valid_bearer(request, key):
+        if tenant_key and not key:
+            return JSONResponse(
+                {"detail": "Set STEGALIGHT_ADMIN_KEY to access admin endpoints when tenant sealing is enabled"},
+                status_code=403, headers=PRIVATE_HEADERS)
+        client_ip = _client_ip(request)
+        if key:
             origin = request.headers.get("origin")
-            local_origin = f"{request.url.scheme}://{request.url.netloc}"
+            local_origin = f"{_request_scheme(request)}://{request.url.netloc}"
             if request.method not in ("GET", "HEAD", "OPTIONS") and origin and origin != local_origin:
                 return JSONResponse({"detail": "Cross-origin admin write denied"}, status_code=403, headers=PRIVATE_HEADERS)
-            if path != f"{ADMIN_PREFIX}/login" and not valid_session(request):
+            if request.headers.get("authorization"):
+                retry_after = limiter.retry_after(client_ip)
+                if retry_after is not None:
+                    return JSONResponse({"detail": "Too many failed authentication attempts"}, status_code=429,
+                                        headers={**PRIVATE_HEADERS, "Retry-After": str(retry_after)})
+                if valid_bearer(request, key):
+                    limiter.reset(client_ip)
+                    response = await call_next(request)
+                    response.headers.update(PRIVATE_HEADERS)
+                    return response
+                retry_after = limiter.record_failure(client_ip)
+                LOG.warning("Rejected admin bearer auth from %s on %s", client_ip, path)
+                if retry_after is not None:
+                    return JSONResponse({"detail": "Too many failed authentication attempts"}, status_code=429,
+                                        headers={**PRIVATE_HEADERS, "Retry-After": str(retry_after)})
+                return JSONResponse({"detail": "Admin authentication required"}, status_code=401,
+                                    headers={**PRIVATE_HEADERS, "WWW-Authenticate": "Bearer"})
+            if path == f"{ADMIN_PREFIX}/login":
+                retry_after = limiter.retry_after(client_ip)
+                if retry_after is not None:
+                    return JSONResponse({"detail": "Too many failed admin login attempts"}, status_code=429,
+                                        headers={**PRIVATE_HEADERS, "Retry-After": str(retry_after)})
+            elif path != f"{ADMIN_PREFIX}/logout" and not valid_session(request):
                 headers = {**PRIVATE_HEADERS, "WWW-Authenticate": "Bearer"}
                 if path.endswith("/report") and "text/html" in request.headers.get("accept", ""):
                     login = escape("/admin?" + urlencode({"next": path}), quote=True)
@@ -143,14 +282,31 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
 
     @router.post("/login")
     def login(body: AdminLogin, request: Request, response: Response) -> dict:
-        if key and not hmac.compare_digest(body.key.encode(), secret):
-            raise HTTPException(401, "Invalid admin key", headers={"WWW-Authenticate": "Bearer"})
         if key:
+            client_ip = _client_ip(request)
+            retry_after = limiter.retry_after(client_ip)
+            if retry_after is not None:
+                raise HTTPException(429, "Too many failed admin login attempts",
+                                    headers={"Retry-After": str(retry_after)})
+            if not hmac.compare_digest(body.key.encode(), secret):
+                retry_after = limiter.record_failure(client_ip)
+                LOG.warning("Failed admin login attempt from %s", client_ip)
+                if retry_after is not None:
+                    raise HTTPException(429, "Too many failed admin login attempts",
+                                        headers={"Retry-After": str(retry_after)})
+                raise HTTPException(401, "Invalid admin key", headers={"WWW-Authenticate": "Bearer"})
+            limiter.reset(client_ip)
             value = f"{int(time.time()) + SESSION_SECONDS}.{secrets.token_urlsafe(24)}"
             response.set_cookie(COOKIE, f"{value}.{signature(value)}", max_age=SESSION_SECONDS,
-                                path=ADMIN_PREFIX, httponly=True, secure=request.url.scheme == "https",
+                                path="/", httponly=True, secure=_request_scheme(request) == "https",
                                 samesite="strict")
         return {"authenticated": True}
+
+    @router.post("/logout")
+    def logout(request: Request, response: Response) -> dict:
+        response.delete_cookie(COOKIE, path="/", httponly=True, secure=_request_scheme(request) == "https",
+                               samesite="strict")
+        return {"authenticated": False}
 
     @router.get("/fleet")
     def fleet(request: Request) -> dict:
@@ -158,6 +314,7 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
         digest = getattr(getattr(request.app.state, "service", None), "checkpoint_sha256", None)
         result["checkpoint"] = {"sha256": digest, "verified": digest == CHECKPOINT_SHA256}
         result["tenant_seal_enabled"] = bool(tenant_key)
+        result["auth_enabled"] = bool(key)
         return result
 
     @router.post("/registry/register")
@@ -240,10 +397,10 @@ def render_certificate(evidence: dict) -> str:
     captured_ist = datetime.fromisoformat(evidence["created_utc"].replace("Z", "+00:00")).astimezone(IST)
     recorded_ist = captured_ist.isoformat(timespec="milliseconds")
     rows = (
-        ("Pilot Z", f'{evidence["pilot_zscore"]:.2f}'),
+        ("Pilot Z", f'{evidence["pilot_zscore"]:.2f}' if evidence.get("pilot_zscore") is not None else "—"),
         ("HD", case["hamming_distance"]),
-        ("In-band ratio", f'{evidence["in_band_ratio"]:.3f}'),
-        ("Presence", f'{evidence["presence_probability"]:.1%}'),
+        ("In-band ratio", f'{evidence["in_band_ratio"]:.3f}' if evidence.get("in_band_ratio") is not None else "—"),
+        ("Presence", f'{evidence["presence_probability"]:.1%}' if evidence.get("presence_probability") is not None else "—"),
         ("Matched scale", case["matched_scale"]),
         ("Crop mode", case["crop_mode"]),
         ("Processing time", f'{case["processing_ms"]} ms'),

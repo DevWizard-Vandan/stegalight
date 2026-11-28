@@ -9,7 +9,11 @@ async function postData(url, form, signal) {
 
 async function checkedJson(response) {
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : `Request failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(typeof result.detail === 'string' ? result.detail : `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 

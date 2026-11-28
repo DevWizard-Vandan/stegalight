@@ -28,6 +28,11 @@ ULW_ALPHA = 2
 PM_REMOVE = 1
 MONITORINFOF_PRIMARY = 1
 HGDI_ERROR = ct.c_void_p(-1).value
+TRANSIENT_DESKTOP_ERRORS = frozenset({0, 5, 87, 1400})
+
+
+class DesktopUnavailableError(OSError):
+    """Raised when the Windows desktop surface is temporarily inaccessible (lock/UAC/sleep)."""
 
 
 class MonitorInfo(ct.Structure):
@@ -147,7 +152,10 @@ def enumerate_monitors(*, primary_only: bool = False) -> tuple[Monitor, ...]:
         return True
 
     if not api.user.EnumDisplayMonitors(None, None, collect, 0):
-        raise ct.WinError(errors[0] if errors else ct.get_last_error())
+        err = errors[0] if errors else ct.get_last_error()
+        if err in TRANSIENT_DESKTOP_ERRORS:
+            return ()
+        raise ct.WinError(err)
     return tuple(sorted(monitors, key=lambda monitor: (not monitor.primary, monitor.left, monitor.top)))
 
 
@@ -205,7 +213,10 @@ class LayeredWindow:
         if not self.api.user.UpdateLayeredWindow(self.hwnd, None, ct.byref(self._position),
                                                 ct.byref(self._size), self.dc, ct.byref(self._origin),
                                                 0, ct.byref(self._blend), ULW_ALPHA):
-            raise ct.WinError()
+            err = ct.get_last_error()
+            if err in TRANSIENT_DESKTOP_ERRORS:
+                raise DesktopUnavailableError(err, ct.FormatError(err))
+            raise ct.WinError(err)
         if not self.visible:
             self.api.user.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
             self.visible = True
@@ -218,7 +229,10 @@ class LayeredWindow:
 
     def reaffirm_topmost(self) -> None:
         if self.visible and not self.api.user.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, TOPMOST_FLAGS):
-            raise ct.WinError()
+            err = ct.get_last_error()
+            if err in TRANSIENT_DESKTOP_ERRORS:
+                raise DesktopUnavailableError(err, ct.FormatError(err))
+            raise ct.WinError(err)
 
     def close(self) -> None:
         if self.hwnd and not self.api.user.DestroyWindow(self.hwnd):

@@ -5,6 +5,7 @@
   const count = 25;
   const next = new URLSearchParams(location.search).get('next');
   const certificate = /^\/api\/admin\/incidents\/SL-[0-9]{8}-[0-9]{4,}\/report$/;
+  const allowedNext = path => path === '/verify-leak' || certificate.test(path || '');
   const reportPath = caseId => `/api/admin/incidents/${encodeURIComponent(caseId)}/report`;
   const timestamp = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
   let query = new URLSearchParams();
@@ -75,6 +76,7 @@
   function lock() {
     generation++;
     $('admin-content').hidden = true;
+    $('admin-logout').hidden = true;
     $('seat-token').value = '';
     $('seat-token-field').hidden = true;
     statusText($('admin-status'), 'Admin sign-in required');
@@ -100,11 +102,12 @@
         checkedJson(tamperRes), checkedJson(webhookRes)
       ]);
       if (request !== generation) return;
-      if (certificate.test(next || '')) {
+      if (allowedNext(next)) {
         location.replace(next);
         return;
       }
       $('admin-content').hidden = false;
+      $('admin-logout').hidden = !fleet.auth_enabled;
       tenantEnabled = fleet.tenant_seal_enabled;
       $('directory-form').elements.user_id.max = tenantEnabled ? 65535 : 16777215;
       $('active-kpi').textContent = fleet.summary.active_protected;
@@ -249,6 +252,13 @@
   });
   $('case-previous').addEventListener('click', () => { offset = Math.max(0, offset - count); void refresh(); });
   $('case-next').addEventListener('click', () => { offset += count; void refresh(); });
+  $('admin-logout').addEventListener('click', async () => {
+    try {
+      await postJson('/api/admin/logout', {});
+    } finally {
+      lock();
+    }
+  });
   void refresh();
   setInterval(refresh, 15000);
 })();

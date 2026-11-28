@@ -14,7 +14,7 @@ import threading
 from PIL import Image, ImageOps
 
 from core_crypto_ecc.payload import IST, timestamp_min_to_datetime
-from .registry import ensure_directory, write_identity
+from .registry import ensure_directory, open_sqlite, write_identity
 
 UTC = timezone.utc
 ONLINE_WINDOW = timedelta(seconds=150)
@@ -124,7 +124,7 @@ class AdminStore:
     @contextmanager
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=15)) as connection, connection:
+        with closing(open_sqlite(self.path, timeout=15.0, write=not self._initialized)) as connection, connection:
             connection.row_factory = sqlite3.Row
             with self._initialization:
                 if not self._initialized:

@@ -77,7 +77,7 @@ def _tenant_tile(client, seat):
 
 def _jpeg_decode(client, marked):
     quad, jpeg, _ = _whatsapp_photo(marked)
-    response = client.post("/api/decode", files={"file": ("hardening.jpg", jpeg, "image/jpeg")},
+    response = client.post("/api/decode", headers=ADMIN, files={"file": ("hardening.jpg", jpeg, "image/jpeg")},
                            data={"quad_points": json.dumps(quad)})
     assert response.status_code == 200, response.text
     return response.json(), len(jpeg)
@@ -132,7 +132,7 @@ def test_forged_or_wrong_tenant_watermark_rejected(tenant):
         marked = simulate_dwm_composite(host, compose_overlay(_residual(optical.residual), 512, 512, tile_scale=1.))
         content = io.BytesIO()
         Image.fromarray(marked).save(content, "PNG")
-        response = client.post("/api/decode", files={"file": ("untrusted.png", content.getvalue(), "image/png")})
+        response = client.post("/api/decode", headers=ADMIN, files={"file": ("untrusted.png", content.getvalue(), "image/png")})
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["detected"] is False and result["crypto_status"] == "invalid_signature", result["metrics"]

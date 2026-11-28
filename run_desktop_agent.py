@@ -19,7 +19,9 @@ from PIL import Image, ImageDraw
 from desktop_agent.agent import CHECKPOINT, TileClient, load_agent_config
 from desktop_agent.compositor import PROFILES as PROFILE_NAMES, premultiplied_tile, tile_to_monitor
 from desktop_agent.watchdog import background_reporter, supervise, worker_command
-from desktop_agent.win32_overlay import OverlayController, enable_dpi_awareness, pump_messages, self_test
+from desktop_agent.win32_overlay import (
+    DesktopUnavailableError, OverlayController, enable_dpi_awareness, pump_messages, self_test,
+)
 
 LOG = logging.getLogger("StegaLight")
 STRENGTHS = ((.7, "0.7× (Ultra-Stealth)"), (.75, "0.75× (Dark-App Stealth)"), (1., "1.0× (Default)"),
@@ -206,6 +208,7 @@ class DesktopAgent:
         polarity = 0
         next_watchdog = next_frame = 0.0
         previous_status = None
+        desktop_unavailable = False
         try:
             self._start_tray()
             threading.Thread(target=self._fetch_loop, name="StegaLight tile fetch", daemon=True).start()
@@ -213,37 +216,48 @@ class DesktopAgent:
             while not self.stop.is_set() and pump_messages():
                 dirty = self._apply_changes()
                 now = time.monotonic()
-                if now >= next_watchdog:
-                    dirty |= self.overlay.refresh_monitors()
-                    next_watchdog = now + 2
-                    for window in self.overlay.windows.values():
-                        window.reaffirm_topmost()
-                settings = self.settings
-                if dirty:
-                    buffers.clear()
-                    if settings.enabled and self.tile is not None and self.overlay.windows:
-                        residual = self.tile.residual
-                        options = {"strength": settings.strength, "tile_scale": settings.tile_scale,
-                                   "profile": settings.profile}
-                        positive = premultiplied_tile(residual, **options)
-                        negative = premultiplied_tile(-residual, **options) if settings.temporal else None
-                        for monitor, window in self.overlay.windows.items():
-                            pixels = tile_to_monitor(positive, monitor.width, monitor.height)
-                            window.update(pixels)
-                            if negative is not None:
-                                buffers[monitor] = (pixels, tile_to_monitor(negative, monitor.width, monitor.height))
-                        polarity, next_frame = 0, time.monotonic() + 1 / 60
-                        del pixels
-                    else:
+                try:
+                    if now >= next_watchdog:
+                        dirty |= self.overlay.refresh_monitors()
+                        next_watchdog = now + 2
                         for window in self.overlay.windows.values():
-                            window.hide()
-                elif buffers and now >= next_frame:
-                    ticks = math.floor((now - next_frame) * 60) + 1
-                    if ticks % 2:
-                        polarity ^= 1
-                        for monitor, pair in buffers.items():
-                            self.overlay.windows[monitor].update(pair[polarity])
-                    next_frame += ticks / 60
+                            window.reaffirm_topmost()
+                    settings = self.settings
+                    if dirty or (desktop_unavailable and self.overlay.windows):
+                        buffers.clear()
+                        if settings.enabled and self.tile is not None and self.overlay.windows:
+                            residual = self.tile.residual
+                            options = {"strength": settings.strength, "tile_scale": settings.tile_scale,
+                                       "profile": settings.profile}
+                            positive = premultiplied_tile(residual, **options)
+                            negative = premultiplied_tile(-residual, **options) if settings.temporal else None
+                            for monitor, window in self.overlay.windows.items():
+                                pixels = tile_to_monitor(positive, monitor.width, monitor.height)
+                                window.update(pixels)
+                                if negative is not None:
+                                    buffers[monitor] = (pixels, tile_to_monitor(negative, monitor.width, monitor.height))
+                            polarity, next_frame = 0, time.monotonic() + 1 / 60
+                            del pixels
+                            if desktop_unavailable:
+                                LOG.info("Desktop overlay restored")
+                                desktop_unavailable = False
+                        else:
+                            for window in self.overlay.windows.values():
+                                window.hide()
+                    elif buffers and now >= next_frame:
+                        ticks = math.floor((now - next_frame) * 60) + 1
+                        if ticks % 2:
+                            polarity ^= 1
+                            for monitor, pair in buffers.items():
+                                self.overlay.windows[monitor].update(pair[polarity])
+                        next_frame += ticks / 60
+                except DesktopUnavailableError as exc:
+                    self.overlay.close()
+                    buffers.clear()
+                    if not desktop_unavailable:
+                        LOG.warning("Desktop surface temporarily unavailable; waiting to restore overlay: %s", exc)
+                    desktop_unavailable = True
+                    next_watchdog = now + 2
                 status = self.status()
                 self._publish_heartbeat_state()
                 status_changed = status != previous_status
@@ -251,13 +265,14 @@ class DesktopAgent:
                     previous_status = status
                     LOG.info("%s", status)
                 tray = self.tray
-                if tray is not None and (dirty or status_changed):
+                if tray is not None and (status_changed or (dirty and not self.managed)):
                     try:
                         tray.update_menu()
                     except (OSError, RuntimeError) as exc:
                         LOG.warning("Tray unavailable. Press Ctrl+C to quit. %s", exc)
                         tray.stop()
-                self.stop.wait(max(0, min(.025, next_frame - time.monotonic())) if buffers else .025)
+                wait_for = .5 if desktop_unavailable else (max(0, min(.025, next_frame - time.monotonic())) if buffers else .025)
+                self.stop.wait(wait_for)
         finally:
             self.stop.set()
             self.heartbeat_ready.set()
@@ -295,11 +310,14 @@ def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None =
     config_args.add_argument("--config", type=Path)
     config_args.add_argument("--self-test", action="store_true")
     config, unknown = config_args.parse_known_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else argv
+    cli_managed = "--managed" in raw_argv
     if config_dir is None:
         entry = sys.executable if getattr(sys, "frozen", False) else __file__
         config_dir = Path(entry).resolve().parent
-    path = config.config or config_dir / "stegalight_agent.json"
-    if (config.config is not None or path.is_file()) and not config.self_test and "-h" not in unknown and "--help" not in unknown:
+    default_path = config_dir / "stegalight_agent.json"
+    path = default_path if cli_managed else (config.config or default_path)
+    if (path.is_file() or (not cli_managed and config.config is not None)) and not config.self_test and "-h" not in unknown and "--help" not in unknown:
         try:
             parser.set_defaults(**load_agent_config(path))
         except (OSError, ValueError) as exc:
@@ -310,6 +328,8 @@ def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None =
     args.profile = args.profile.replace("-", "_")
     if not math.isfinite(args.strength) or not 0 <= args.strength <= 10:
         parser.error("--strength must be between 0 and 10")
+    if args.managed and args.strength < 0.5:
+        args.strength = 0.5
     return parser, args
 
 

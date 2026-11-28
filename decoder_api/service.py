@@ -142,7 +142,7 @@ class StegaLightService:
         self._color_direction = self.pipeline.encoder.color_direction().detach().cpu().numpy().reshape(3)
         # The frozen pipeline updates diagnostic and reference buffers during inference.
         self._model_lock = threading.Lock()
-        self.generate_tile = lru_cache(maxsize=64)(self._generate_tile)
+        self.generate_tile = lru_cache(maxsize=256)(self._generate_tile)
 
     @torch.no_grad()
     def _generate_tile(self, user_id: int, machine_id: int, timestamp_min: int) -> EncodedTile:
