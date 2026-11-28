@@ -113,6 +113,12 @@ class EncodedTile:
     psnr_db: float
     peak_delta: float
 
+    def shifted(self, dx: int, dy: int) -> EncodedTile:
+        residual = np.frombuffer(self.residual, dtype="<f4").reshape(TILE_SIZE, TILE_SIZE, 3)
+        rolled = np.roll(residual, (dy, dx), axis=(0, 1))
+        pixels = np.clip(128 + np.rint(rolled * 255), 0, 255).astype(np.uint8)
+        return EncodedTile(rolled.tobytes(), png_bytes(pixels), self.psnr_db, self.peak_delta)
+
 
 @dataclass(frozen=True)
 class ScaleAttempt:

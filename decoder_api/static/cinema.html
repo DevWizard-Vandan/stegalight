@@ -7,7 +7,9 @@
   <script src="/static/common.js" defer></script><script src="/static/cinema.js" defer></script>
 </head>
 <body class="cinema-page">
-  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/verify-leak">Verify a capture</a></nav></header>
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav aria-label="Main navigation">
+    <a href="/admin">Admin</a><a href="/verify-leak">Verify leak</a><a href="/demo-screen">Protected screen</a><a href="/cinema-demo" aria-current="page">Cinema demo</a><a href="/optibridge">OptiBridge</a>
+  </nav></header>
   <main class="cinema-shell">
     <div class="intro"><h1>Cinema mastering</h1><p>Preview a content-adaptive watermark and trace it through a simulated camera recording.</p></div>
     <div class="cinema-grid">

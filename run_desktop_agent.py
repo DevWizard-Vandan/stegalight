@@ -16,15 +16,16 @@ import webbrowser
 
 from PIL import Image, ImageDraw
 
-from desktop_agent.agent import CHECKPOINT, TileClient
-from desktop_agent.compositor import premultiplied_tile, tile_to_monitor
+from desktop_agent.agent import CHECKPOINT, TileClient, load_agent_config
+from desktop_agent.compositor import PROFILES as PROFILE_NAMES, premultiplied_tile, tile_to_monitor
+from desktop_agent.watchdog import background_reporter, supervise, worker_command
 from desktop_agent.win32_overlay import OverlayController, enable_dpi_awareness, pump_messages, self_test
 
 LOG = logging.getLogger("StegaLight")
-STRENGTHS = ((.7, "0.7× (Ultra-Stealth)"), (1., "1.0× (Default)"),
+STRENGTHS = ((.7, "0.7× (Ultra-Stealth)"), (.75, "0.75× (Dark-App Stealth)"), (1., "1.0× (Default)"),
              (1.5, "1.5× (Office Glare)"), (2.5, "2.5× (Calibration)"))
 SCALES = ((2., "2× Broadcast (512 px)"), (1., "1× Fine-Crop (256 px)"))
-PROFILES = (("standard", "Standard"), ("stealth", "Stealth (Blue-Dominant)"))
+PROFILES = (("standard", "Standard"), ("stealth", "Stealth (Blue-Dominant)"), ("dark_stealth", "Dark Stealth"))
 
 
 @dataclass(frozen=True)
@@ -37,14 +38,18 @@ class Settings:
 
 
 class DesktopAgent:
-    def __init__(self, client: TileClient, settings: Settings, *, primary_only: bool, cli_only: bool) -> None:
+    def __init__(self, client: TileClient, settings: Settings, *, primary_only: bool, cli_only: bool,
+                 managed: bool = False) -> None:
         self.client = client
         self.settings = settings
         self.cli_only = cli_only
+        self.managed = managed
         self.overlay = OverlayController(primary_only=primary_only)
         self.commands = SimpleQueue()
         self.updates = SimpleQueue()
         self.stop = threading.Event()
+        self.heartbeat_ready = threading.Event()
+        self.heartbeat_state = None
         self.tile = client.cached_tile()
         self.registered = False
         self.tray = None
@@ -65,6 +70,8 @@ class DesktopAgent:
         else:
             state = "Active" if self.registered else "Active (registration pending)"
         scale = "2× Broadcast" if settings.tile_scale == 2 else "1× Fine-Crop"
+        if self.managed:
+            return f"Protected by Corporate Policy · {state}"
         return f"{state} · #{self.client.user_id} · {self.client.machine_name} · {scale} · {settings.strength}×"
 
     def _fetch_loop(self) -> None:
@@ -82,24 +89,60 @@ class DesktopAgent:
                 delay = remaining if current else min(10, remaining)
             self.stop.wait(delay)
 
+    def _heartbeat_loop(self) -> None:
+        while not self.stop.is_set():
+            self.heartbeat_ready.wait(60)
+            self.heartbeat_ready.clear()
+            sample = self.heartbeat_state
+            if sample is not None and not self.stop.is_set():
+                settings, count, status = sample
+                self.client.send_heartbeat(strength=settings.strength, tile_scale=settings.tile_scale,
+                                           profile=settings.profile, monitor_count=count, status=status)
+
+    def _publish_heartbeat_state(self) -> None:
+        count = len(self.overlay.windows)
+        active = self.settings.enabled and self.settings.strength > 0 and self.tile is not None and count > 0
+        sample = self.settings, count, "active" if active else "paused"
+        if sample != self.heartbeat_state:
+            self.heartbeat_state = sample
+            self.heartbeat_ready.set()
+
+    def _tray_menu(self, menu, item):
+        status = item(lambda _item: self.status(), None, enabled=False)
+        if self.managed:
+            return menu(status)
+
+        def choices(field, values):
+            def option(value, label):
+                def select(_icon, _item):
+                    self.commands.put((field, value))
+
+                def checked(_item):
+                    return getattr(self.settings, field) == value
+
+                return item(label, select, checked=checked, radio=True)
+            return menu(*(option(value, label) for value, label in values))
+
+        return menu(
+            status,
+            item(lambda _item: "Pause Protection" if self.settings.enabled else "Protection On",
+                 lambda _icon, _item: self.commands.put(("enabled", not self.settings.enabled))),
+            item("Optical Strength", choices("strength", STRENGTHS)),
+            item("Tile Scale", choices("tile_scale", SCALES)),
+            item("Profile", choices("profile", PROFILES)),
+            item("60 Hz Temporal Polarity",
+                 lambda _icon, _item: self.commands.put(("temporal", not self.settings.temporal)),
+                 checked=lambda _item: self.settings.temporal),
+            menu.SEPARATOR,
+            item("Open Forensic Portal", lambda _icon, _item: webbrowser.open(self.client.portal_url)),
+            item("Quit", lambda _icon, _item: self.stop.set()),
+        )
+
     def _start_tray(self) -> None:
         if self.cli_only:
             return
         try:
             import pystray
-
-            menu, item = pystray.Menu, pystray.MenuItem
-
-            def choices(field, values):
-                def option(value, label):
-                    def select(_icon, _item):
-                        self.commands.put((field, value))
-
-                    def checked(_item):
-                        return getattr(self.settings, field) == value
-
-                    return item(label, select, checked=checked, radio=True)
-                return menu(*(option(value, label) for value, label in values))
 
             image = Image.new("RGBA", (64, 64))
             draw = ImageDraw.Draw(image)
@@ -107,20 +150,7 @@ class DesktopAgent:
             draw.rounded_rectangle((10, 13, 53, 43), radius=5, outline="#78ffce", width=3)
             draw.line([(14, 29), (23, 29), (28, 21), (35, 36), (41, 29), (50, 29)], fill="#78ffce", width=3)
             draw.line((24, 50, 40, 50), fill="#78ffce", width=3)
-            tray_menu = menu(
-                item(lambda _item: self.status(), None, enabled=False),
-                item(lambda _item: "Pause Protection" if self.settings.enabled else "Protection On",
-                     lambda _icon, _item: self.commands.put(("enabled", not self.settings.enabled))),
-                item("Optical Strength", choices("strength", STRENGTHS)),
-                item("Tile Scale", choices("tile_scale", SCALES)),
-                item("Profile", choices("profile", PROFILES)),
-                item("60 Hz Temporal Polarity",
-                     lambda _icon, _item: self.commands.put(("temporal", not self.settings.temporal)),
-                     checked=lambda _item: self.settings.temporal),
-                menu.SEPARATOR,
-                item("Open Forensic Portal", lambda _icon, _item: webbrowser.open(self.client.portal_url)),
-                item("Quit", lambda _icon, _item: self.stop.set()),
-            )
+            tray_menu = self._tray_menu(pystray.Menu, pystray.MenuItem)
             icon = pystray.Icon("StegaLight", image, "StegaLight Desktop", tray_menu)
 
             def setup(ready_icon):
@@ -155,8 +185,9 @@ class DesktopAgent:
         try:
             while True:
                 field, value = self.commands.get_nowait()
-                self.settings = replace(self.settings, **{field: value})
-                dirty = True
+                if not self.managed:
+                    self.settings = replace(self.settings, **{field: value})
+                    dirty = True
         except Empty:
             pass
         try:
@@ -170,6 +201,7 @@ class DesktopAgent:
 
     def run(self) -> None:
         enable_dpi_awareness()
+        self.tile = self.client.cached_tile()
         buffers = {}
         polarity = 0
         next_watchdog = next_frame = 0.0
@@ -177,6 +209,7 @@ class DesktopAgent:
         try:
             self._start_tray()
             threading.Thread(target=self._fetch_loop, name="StegaLight tile fetch", daemon=True).start()
+            threading.Thread(target=self._heartbeat_loop, name="StegaLight heartbeat", daemon=True).start()
             while not self.stop.is_set() and pump_messages():
                 dirty = self._apply_changes()
                 now = time.monotonic()
@@ -212,6 +245,7 @@ class DesktopAgent:
                             self.overlay.windows[monitor].update(pair[polarity])
                     next_frame += ticks / 60
                 status = self.status()
+                self._publish_heartbeat_state()
                 status_changed = status != previous_status
                 if status_changed:
                     previous_status = status
@@ -226,6 +260,7 @@ class DesktopAgent:
                 self.stop.wait(max(0, min(.025, next_frame - time.monotonic())) if buffers else .025)
         finally:
             self.stop.set()
+            self.heartbeat_ready.set()
             self.overlay.close()
             tray = self.tray
             if tray is not None:
@@ -234,23 +269,52 @@ class DesktopAgent:
                 self.tray_thread.join(timeout=1)
 
 
-def main() -> int:
+def parse_agent_args(argv: list[str] | None = None, *, config_dir: Path | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="Path to a StegaLight JSON configuration file")
     parser.add_argument("--server", default="http://127.0.0.1:8000")
+    parser.add_argument("--registry-token", default=os.getenv("STEGALIGHT_REGISTRY_TOKEN"))
+    parser.add_argument("--tile-token", default=os.getenv("STEGALIGHT_SEAT_TOKEN"))
     parser.add_argument("--user-id", type=int)
     parser.add_argument("--machine")
     parser.add_argument("--display-name")
     parser.add_argument("--strength", type=float, default=1.0)
     parser.add_argument("--tile-scale", type=float, choices=(1., 2.), default=2.)
-    parser.add_argument("--profile", choices=("standard", "stealth"), default="standard")
-    parser.add_argument("--primary-only", action="store_true")
+    parser.add_argument("--profile", choices=PROFILE_NAMES, default="standard")
+    parser.add_argument("--primary-only", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--temporal", action="store_true", help="Alternate polarity at a best-effort 60 Hz")
     parser.add_argument("--cli-only", action="store_true")
     parser.add_argument("--offline-local", action="store_true", help="Generate on CPU on outage (requires PyTorch)")
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--managed", action="store_true")
+    parser.add_argument("--watchdog", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    config_args = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    config_args.add_argument("--config", type=Path)
+    config_args.add_argument("--self-test", action="store_true")
+    config, unknown = config_args.parse_known_args(argv)
+    if config_dir is None:
+        entry = sys.executable if getattr(sys, "frozen", False) else __file__
+        config_dir = Path(entry).resolve().parent
+    path = config.config or config_dir / "stegalight_agent.json"
+    if (config.config is not None or path.is_file()) and not config.self_test and "-h" not in unknown and "--help" not in unknown:
+        try:
+            parser.set_defaults(**load_agent_config(path))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not load {path}: {exc}")
+    args = parser.parse_args(argv)
+    if args.tile_scale not in (1., 2.) or args.profile not in PROFILE_NAMES:
+        parser.error("Tile scale must be 1 or 2 and profile must be standard, stealth, or dark-stealth")
+    args.profile = args.profile.replace("-", "_")
+    if not math.isfinite(args.strength) or not 0 <= args.strength <= 10:
+        parser.error("--strength must be between 0 and 10")
+    return parser, args
+
+
+def main() -> int:
+    parser, args = parse_agent_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(errors="backslashreplace")
@@ -268,17 +332,22 @@ def main() -> int:
         return 0
     if args.user_id is None:
         parser.error("--user-id is required")
-    if not math.isfinite(args.strength) or not 0 <= args.strength <= 10:
-        parser.error("--strength must be between 0 and 10")
+    if args.offline_local and getattr(sys, "frozen", False):
+        parser.error("The standalone agent uses the cached server tile when offline")
+    if args.offline_local and args.tile_token:
+        parser.error("Tenant seats use the cached authenticated tile when offline")
     try:
         client = TileClient(args.server, args.user_id, machine_name=args.machine, display_name=args.display_name,
                             cache_path=args.cache, offline_local=args.offline_local, checkpoint=args.checkpoint,
-                            registry_token=os.getenv("STEGALIGHT_REGISTRY_TOKEN"))
+                            registry_token=args.registry_token, tile_token=args.tile_token)
     except ValueError as exc:
         parser.error(str(exc))
     try:
+        if args.watchdog and not args.worker:
+            return supervise(worker_command(str(Path(__file__).resolve()), sys.argv[1:]),
+                             background_reporter(client.send_tamper), restart_clean_exit=args.managed)
         DesktopAgent(client, Settings(args.strength, args.tile_scale, args.profile, args.temporal),
-                     primary_only=args.primary_only, cli_only=args.cli_only).run()
+                     primary_only=args.primary_only, cli_only=args.cli_only, managed=args.managed).run()
     except KeyboardInterrupt:
         pass
     except OSError as exc:

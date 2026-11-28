@@ -6,7 +6,9 @@
   <script src="/static/common.js" defer></script><script src="/static/bridge.js" defer></script><script src="/static/bridge-pro.js" defer></script>
 </head>
 <body>
-  <header class="top"><a class="brand" href="/">StegaLight</a><nav><a href="/verify-leak">Verify leak</a></nav></header>
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav aria-label="Main navigation">
+    <a href="/admin">Admin</a><a href="/verify-leak">Verify leak</a><a href="/demo-screen">Protected screen</a><a href="/cinema-demo">Cinema demo</a><a href="/optibridge" aria-current="page">OptiBridge</a>
+  </nav></header>
   <main class="shell">
     <div class="intro"><h1>OptiBridge</h1><p>Transfer data through visible optical packets.</p></div>
     <label class="bridge-mode">Transfer mode<select id="bridge-mode"><option value="qr">Visible QR</option><option value="pro">OptiBridge Pro · Authorized Diode Stream</option></select></label>

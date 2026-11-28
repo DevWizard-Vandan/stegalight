@@ -1,0 +1,13 @@
+{
+  "server_url": "https://stegalight.example.com",
+  "registry_token": "",
+  "tile_token": "",
+  "user_id": 4829,
+  "machine_name": "FINANCE-WS-01",
+  "strength": 1.0,
+  "tile_scale": 2.0,
+  "profile": "standard",
+  "primary_only": false,
+  "managed": false,
+  "watchdog": false
+}

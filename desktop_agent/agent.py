@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cached_property
 import getpass
+import hashlib
 from http.client import HTTPException
 import json
 import logging
@@ -24,7 +26,37 @@ LOG = logging.getLogger(__name__)
 TILE_BYTES = int(np.prod(TILE_SHAPE)) * 4
 HEADER_LIMIT = 4096
 CACHE_VERSION = 1
+AGENT_VERSION = "9.5.0"
 CHECKPOINT = Path(__file__).resolve().parents[1] / "artifacts" / "steganet_phase3.pt"
+CONFIG_FIELDS = {
+    "server_url": ("server", (str,)),
+    "registry_token": ("registry_token", (str,)),
+    "tile_token": ("tile_token", (str,)),
+    "user_id": ("user_id", (int,)),
+    "machine_name": ("machine", (str,)),
+    "display_name": ("display_name", (str,)),
+    "strength": ("strength", (int, float)),
+    "tile_scale": ("tile_scale", (int, float)),
+    "profile": ("profile", (str,)),
+    "primary_only": ("primary_only", (bool,)),
+    "managed": ("managed", (bool,)),
+    "watchdog": ("watchdog", (bool,)),
+}
+
+
+def load_agent_config(path: Path) -> dict:
+    document = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(document, dict):
+        raise ValueError("Agent config must be a JSON object")
+    defaults = {}
+    for field, value in document.items():
+        if field not in CONFIG_FIELDS:
+            raise ValueError(f"Unknown agent config field {field!r}")
+        key, accepted = CONFIG_FIELDS[field]
+        if type(value) not in accepted:
+            raise ValueError(f"Invalid type for agent config field {field!r}")
+        defaults[key] = value
+    return defaults
 
 
 @dataclass(frozen=True)
@@ -43,7 +75,7 @@ class TileClient:
     def __init__(
         self, server: str, user_id: int, *, machine_name: str | None = None, display_name: str | None = None,
         cache_path: Path | None = None, timeout: float = 5.0, offline_local: bool = False,
-        checkpoint: Path = CHECKPOINT, registry_token: str | None = None,
+        checkpoint: Path = CHECKPOINT, registry_token: str | None = None, tile_token: str | None = None,
     ) -> None:
         self.server = server.rstrip("/")
         url = urlsplit(self.server)
@@ -61,11 +93,15 @@ class TileClient:
         self.offline_local = offline_local
         self.checkpoint = checkpoint
         self.registry_token = registry_token
+        self.tile_token = tile_token
         self.registered = False
+        self.os_user = getpass.getuser()
         self._last_tile: Tile | None = None
         self._identity = {"user_id": self.user_id, "display_name": self.display_name,
                           "machine_name": self.machine_name}
         self._cache_key = {"server": self.server, "user_id": self.user_id, "machine_name": self.machine_name}
+        if tile_token:
+            self._cache_key["seat_fingerprint"] = hashlib.sha256(tile_token.encode()).hexdigest()
 
     @property
     def portal_url(self) -> str:
@@ -112,17 +148,46 @@ class TileClient:
                 except OSError as exc:
                     LOG.warning("Could not remove temporary tile cache: %s", exc)
 
-    def _register(self) -> None:
-        request = Request(f"{self.server}/api/registry/register", json.dumps(self._identity).encode(),
+    def _post_registry(self, route: str, fields: dict) -> None:
+        request = Request(f"{self.server}/api/registry/{route}", json.dumps(fields).encode(),
                           {"Content-Type": "application/json"}, method="POST")
         if self.registry_token:
             request.add_unredirected_header("Authorization", f"Bearer {self.registry_token}")
+        if self.tile_token:
+            request.add_unredirected_header("X-StegaLight-Seat-Token", self.tile_token)
         with urlopen(request, timeout=self.timeout):
-            self.registered = True
+            pass
+
+    def _register(self) -> None:
+        self._post_registry("register?preserve_display_name=true", self._identity)
+        self.registered = True
+
+    def send_heartbeat(self, *, strength: float, tile_scale: float, profile: str,
+                       monitor_count: int, status: str) -> None:
+        try:
+            self._post_registry("heartbeat", {**self._identity, "os_user": self.os_user, "agent_version": AGENT_VERSION,
+                                 "strength": strength, "tile_scale": tile_scale, "profile": profile,
+                                 "monitor_count": monitor_count, "status": status})
+        except (OSError, HTTPException, ValueError):
+            pass  # Telemetry is best-effort and never gates rendering or tile recovery.
+
+    def send_tamper(self, exit_code: int, utc_timestamp: datetime) -> None:
+        try:
+            self._post_registry("tamper-event", {
+                "user_id": self.user_id, "machine_name": self.machine_name, "os_user": self.os_user,
+                "event_type": "worker_terminated_restarted", "exit_code": exit_code,
+                "utc_timestamp": utc_timestamp.astimezone(timezone.utc).isoformat(),
+            })
+        except (OSError, HTTPException, ValueError):
+            LOG.debug("Tamper alert could not be sent")
 
     def _fetch(self) -> Tile:
         params = urlencode({"user_id": self.user_id, "machine_name": self.machine_name, "format": "f32"})
-        with urlopen(f"{self.server}/api/tile?{params}", timeout=self.timeout) as response:
+        request = f"{self.server}/api/tile?{params}"
+        if self.tile_token:
+            request = Request(request)
+            request.add_unredirected_header("X-StegaLight-Seat-Token", self.tile_token)
+        with urlopen(request, timeout=self.timeout) as response:
             minute = int(response.headers.get("X-Timestamp-Min", "-1"))
             return self._parse_tile(response.read(TILE_BYTES + 1), minute, "server")
 

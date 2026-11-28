@@ -38,9 +38,22 @@ function renderVerdict(container, result, captureUrl) {
   const {detected, payload, metrics} = result;
   const report = node('article', undefined, detected ? 'verdict alert' : 'verdict');
   report.append(node('h3', detected ? 'LEAK CONFIRMED' : 'NO WATERMARK DETECTED'));
+  if (result.crypto_status === 'invalid_signature') {
+    report.append(node('p', 'The optical signal failed tenant authentication.'));
+  }
   if (detected) {
     const identity = payload.preset ? payload.user_name : `User ID #${payload.user_id} (${payload.user_name})`;
     report.append(node('p', `${identity} | Machine ${payload.machine_name} | ${payload.formatted_time_ist}`));
+    if (result.crypto_verified) report.append(node('strong', 'HMAC-SHA256 Authenticated Tenant Seal'));
+    if (result.case_id) {
+      const evidence = node('div', undefined, 'actions');
+      const link = node('a', 'Download Forensic Evidence Certificate', 'button');
+      link.href = `/api/admin/incidents/${encodeURIComponent(result.case_id)}/report`;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      evidence.append(node('strong', `Case ID ${result.case_id}`), link);
+      report.append(evidence);
+    }
   }
   const stats = node('dl');
   for (const [label, value] of Object.entries({

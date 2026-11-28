@@ -15,6 +15,9 @@ CHANNEL_GAINS = {
     # Keep red and green above half the blue amplitude for the frozen RGB carrier.
     "stealth": (0.99, 0.98, 1.05),
 }
+DARK_STEALTH_GAINS = (0.97, 0.97, 1.035)
+DARK_STEALTH_GAIN = 0.60
+PROFILES = ("standard", "stealth", "dark_stealth", "dark-stealth")
 
 
 def premultiplied_tile(
@@ -29,16 +32,19 @@ def premultiplied_tile(
         raise ValueError("Strength must be a finite nonnegative float32 value")
     if tile_scale not in (1.0, 2.0):
         raise ValueError("Tile scale must be 1 or 2")
-    if profile not in CHANNEL_GAINS:
+    if profile not in PROFILES:
         raise ValueError(f"Unknown optical profile {profile!r}")
+    dark = profile in ("dark_stealth", "dark-stealth")
+    gains = DARK_STEALTH_GAINS if dark else CHANNEL_GAINS[profile]
+    optical_gain = OPTICAL_GAIN * DARK_STEALTH_GAIN if dark else OPTICAL_GAIN
 
     side = int(TILE_SIDE * tile_scale)
     planes = []
-    for channel, gain in enumerate(CHANNEL_GAINS[profile]):
+    for channel, gain in enumerate(gains):
         plane = residual[:, :, channel]
         if side != TILE_SIDE:
             plane = np.asarray(Image.fromarray(plane).resize((side, side), Image.Resampling.BILINEAR))
-        planes.append(plane * np.float32(gain * strength * OPTICAL_GAIN))
+        planes.append(plane * np.float32(gain * strength * optical_gain))
     positive = np.maximum(np.maximum(np.maximum(planes[0], planes[1]), planes[2]), 0)
     negative = np.maximum(-np.minimum(np.minimum(planes[0], planes[1]), planes[2]), 0)
     alpha = np.minimum(positive + negative, 0.25)

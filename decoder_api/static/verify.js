@@ -173,6 +173,8 @@
     request = controller;
     const form = new FormData();
     form.append('file', photo);
+    if ($('source-channel').value.trim()) form.append('source_channel', $('source-channel').value.trim());
+    if ($('investigator-note').value.trim()) form.append('investigator_note', $('investigator-note').value.trim());
     // Submit normalized corners and let the server size the warp from the original pixels.
     if ($('crop').checked) form.append('quad_points', JSON.stringify(corners));
     $('decode').disabled = true;

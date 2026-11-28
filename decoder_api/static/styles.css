@@ -5,9 +5,13 @@ body{margin:0;background:var(--bg);color:var(--text);line-height:1.55;min-height
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 :is(a,button,input,select,summary,textarea):focus-visible{outline:2px solid var(--focus);outline-offset:4px}
-.top{height:66px;display:flex;justify-content:space-between;align-items:center;padding:0 max(18px,calc((100% - 1160px)/2));border-bottom:1px solid var(--stroke);background:var(--surface-deep);gap:12px}
+.top{min-height:66px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:10px max(18px,calc((100% - 1160px)/2));border-bottom:1px solid var(--stroke);background:var(--surface-deep);gap:10px 12px}
 .top nav,.actions{display:flex;flex-wrap:wrap;align-items:center;gap:14px}
-.top nav{flex-wrap:nowrap}
+.top a[aria-current=page]{color:var(--text);text-decoration:underline;text-underline-offset:4px}
+.case-context{margin-bottom:12px}
+.case-context[open] summary{margin-bottom:8px}
+.case-context label{display:block;margin-top:8px}
+.case-context input{display:block;width:100%;margin-top:5px;padding:7px 9px;border:1px solid var(--stroke);border-radius:7px;background:var(--surface-deep);color:var(--text)}
 .brand{color:var(--text);font-size:1.12rem;font-weight:750;letter-spacing:-.03em;display:flex;gap:10px;align-items:center}
 .brand::before{content:"";width:13px;height:13px;border:2px solid var(--accent);border-radius:3px;transform:rotate(45deg);box-shadow:inset 0 0 0 2px var(--surface-deep),inset 0 0 0 6px var(--accent)}
 .status{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--stroke);border-radius:20px;padding:5px 11px;font-size:.78rem;color:var(--muted)}

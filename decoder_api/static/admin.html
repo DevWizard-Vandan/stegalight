@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Admin Console · StegaLight</title>
+  <link rel="stylesheet" href="/static/styles.css"><link rel="stylesheet" href="/static/admin.css">
+  <script src="/static/common.js" defer></script><script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <header class="top"><a class="brand" href="/">StegaLight</a><nav aria-label="Main navigation">
+    <a href="/admin" aria-current="page">Admin</a><a href="/verify-leak">Verify leak</a><a href="/demo-screen">Protected screen</a><a href="/cinema-demo">Cinema demo</a><a href="/optibridge">OptiBridge</a>
+  </nav></header>
+  <main class="admin-shell">
+    <div class="admin-heading">
+      <div><h1>Admin Console</h1><p class="hint">Monitor protected endpoints and review confirmed forensic cases.</p></div>
+      <p id="admin-status" class="hint" role="status">Loading fleet and cases…</p>
+    </div>
+    <div id="admin-content" hidden>
+      <section class="admin-kpis" aria-label="Pilot metrics">
+        <article><h2>Protected endpoints online</h2><strong id="active-kpi">—</strong><span id="online-detail"></span></article>
+        <article><h2>Total registered devices</h2><strong id="fleet-kpi">—</strong></article>
+        <article><h2>Confirmed leak cases</h2><strong id="cases-kpi">—</strong></article>
+        <article><h2>Model checkpoint status</h2><strong id="checkpoint-kpi" class="checkpoint-value">—</strong></article>
+      </section>
+      <section class="admin-panel" aria-labelledby="fleet-heading">
+        <div class="section-heading"><div><h2 id="fleet-heading">Live protected fleet</h2><p class="hint">Endpoint status refreshes every 15 seconds.</p></div></div>
+        <div class="table-scroll"><table aria-label="Registered endpoints"><thead><tr>
+          <th scope="col">Status</th><th scope="col">Employee</th><th scope="col">Machine</th>
+          <th scope="col">Protection</th><th scope="col">Strength / Scale</th><th scope="col">Last heartbeat</th>
+        </tr></thead><tbody id="fleet-rows"></tbody></table></div>
+      </section>
+      <section class="admin-panel" aria-labelledby="cases-heading">
+        <div class="section-heading">
+          <h2 id="cases-heading">Forensic leak attribution log</h2>
+          <form id="case-filter" class="admin-form">
+            <label>User ID<input id="filter-user" type="number" min="0" max="16777215" placeholder="Any user"></label>
+            <label>Machine name<input id="filter-machine" type="text" maxlength="128" placeholder="Any hostname"></label>
+            <button type="submit" class="secondary">Filter cases</button>
+          </form>
+        </div>
+        <div class="table-scroll"><table aria-label="Confirmed forensic cases"><thead><tr>
+          <th scope="col">Case ID</th><th scope="col">Received</th><th scope="col">Attributed endpoint</th>
+          <th scope="col">File SHA-256</th><th scope="col">Pilot Z / HD</th><th scope="col">Evidence</th>
+        </tr></thead><tbody id="incident-rows"></tbody></table></div>
+        <div class="case-pages">
+          <button id="case-previous" type="button" class="secondary" disabled>Previous</button>
+          <span id="case-range" class="hint"></span>
+          <button id="case-next" type="button" class="secondary" disabled>Next</button>
+        </div>
+      </section>
+      <section class="admin-panel" aria-labelledby="directory-heading">
+        <div class="section-heading"><div><h2 id="directory-heading">Directory registration</h2><p class="hint">Pre-register a user and hostname before deploying the agent.</p></div></div>
+        <form id="directory-form" class="admin-form directory-form">
+          <label>Employee name<input name="display_name" type="text" maxlength="128" required></label>
+          <label>User ID<input name="user_id" type="number" min="0" max="16777215" required></label>
+          <label>Machine hostname<input name="machine_name" type="text" maxlength="128" required></label>
+          <button type="submit">Register endpoint</button>
+        </form>
+        <p id="directory-status" class="hint" role="status"></p>
+        <label id="seat-token-field" hidden>Seat tile token
+          <input id="seat-token" type="password" readonly autocomplete="off">
+          <button id="copy-seat-token" type="button" class="secondary">Copy tile token</button>
+        </label>
+      </section>
+      <section class="admin-panel" aria-labelledby="tamper-heading">
+        <div class="section-heading"><h2 id="tamper-heading">Tamper &amp; Security Alerts</h2></div>
+        <div class="table-scroll"><table aria-label="Endpoint tamper events"><thead><tr>
+          <th scope="col">Observed</th><th scope="col">Endpoint</th><th scope="col">Event</th><th scope="col">Exit code</th>
+        </tr></thead><tbody id="tamper-rows"></tbody></table></div>
+      </section>
+      <section class="admin-panel" aria-labelledby="webhook-heading">
+        <div class="section-heading"><div><h2 id="webhook-heading">SIEM webhooks</h2><p id="webhook-current" class="hint"></p></div>
+          <button class="secondary" id="webhook-test" type="button" disabled>Send Test SIEM Alert</button>
+        </div>
+        <form id="webhook-form" class="admin-form directory-form">
+          <label>Destination URL<input name="url" type="password" maxlength="2048" autocomplete="off"></label>
+          <label>Signing secret<input name="secret" type="password" maxlength="4096" autocomplete="off"></label>
+          <label>Authorization header<input name="authorization" type="password" maxlength="4096" autocomplete="off"></label>
+          <button type="submit">Save destination</button>
+          <button id="webhook-disable" type="button" class="secondary">Disable</button>
+        </form>
+        <p id="webhook-status" class="hint" role="status"></p>
+        <div class="table-scroll"><table aria-label="Webhook deliveries"><thead><tr>
+          <th scope="col">Attempted</th><th scope="col">Event</th><th scope="col">Status</th><th scope="col">Latency</th>
+        </tr></thead><tbody id="delivery-rows"></tbody></table></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="admin-login" aria-labelledby="login-heading">
+    <form id="login-form" class="login-form">
+      <h2 id="login-heading">Admin sign-in</h2><p class="hint">Enter the pilot admin key to access fleet and evidence records.</p>
+      <label>Admin key<input id="admin-key" type="password" autocomplete="current-password" maxlength="4096" required autofocus></label>
+      <div class="actions"><button type="submit">Sign in</button><a href="/">Command Center</a></div>
+      <p id="login-status" class="hint" role="status"></p>
+    </form>
+  </dialog>
+</body>
+</html>
