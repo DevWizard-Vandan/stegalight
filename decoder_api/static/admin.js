@@ -69,7 +69,12 @@
     report.href = reportPath(record.case_id);
     report.target = '_blank';
     report.rel = 'noopener';
-    textCell(row).append(report);
+    const bundle = node('a', 'Export Signed JSON Bundle', 'button secondary report-link');
+    bundle.href = `/api/admin/incidents/${encodeURIComponent(record.case_id)}/bundle`;
+    bundle.download = `${record.case_id}-evidence-bundle.json`;
+    const actions = node('div', undefined, 'digest');
+    actions.append(report, bundle);
+    textCell(row).append(actions);
     return row;
   }
 

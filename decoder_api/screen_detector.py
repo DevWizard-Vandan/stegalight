@@ -40,8 +40,16 @@ def screen_target_size(quad: np.ndarray, aspect: float | None = None) -> tuple[i
     top, right, bottom, left = np.linalg.norm(quad - np.roll(quad, -1, axis=0), axis=1)
     if aspect is None:
         aspect = float((top + bottom) / (right + left))
+    # Strong yaw shortens the horizontal span while preserving vertical resolution.
+    if 1.15 <= aspect < 1.45 and min(left, right) < .87 * max(left, right):
+        width = int(np.clip(round((left + right) * .8 / 128) * 128, 1024, 1920))
+        return width, round(width / 1.6)
     standard = min((16 / 9, 16 / 10), key=lambda ratio: abs(ratio - aspect))
-    if abs(standard / aspect - 1) <= .05:
+    # Preserve nearly frontal 3:2 panels. Foreshortening can compress
+    # a 16:10 display below 1.48 when photographed off-axis.
+    if abs(aspect - 1.5) < .025:
+        standard = 1.5
+    if abs(standard / aspect - 1) <= .095:
         aspect = standard
     width = int(np.clip(round(max(top, bottom) / 128) * 128, 1024, 1920))
     height = int(np.clip(round(width / aspect), 512, 1920))

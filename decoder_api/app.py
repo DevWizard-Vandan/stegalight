@@ -29,7 +29,7 @@ from .admin_api import DesktopIdentity, EndpointHeartbeat, TamperEvent, install_
 from .admin_store import AdminStore, UTC
 from .crypto_tenant import pack_authenticated_payload, resolve_tenant_minute, seat_token, tile_shift, unpack_authenticated_payload
 from .registry import DesktopRegistry, IdentityCollision
-from .service import StegaLightService, read_rgb_image
+from .service import ServiceBusyError, StegaLightService, read_rgb_image
 from .siem_webhook import WebhookDispatcher
 from cinema_engine.video_io import MAX_VIDEO_BYTES
 from cinema_engine import video_pipeline
@@ -160,6 +160,15 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
     registry_token = os.getenv("STEGALIGHT_REGISTRY_TOKEN")
     tenant_key = os.getenv("STEGALIGHT_TENANT_KEY", "").encode()
     admin_key = os.getenv("STEGALIGHT_ADMIN_KEY", "")
+    evidence_signing_key = os.getenv("STEGALIGHT_EVIDENCE_SIGNING_KEY", "").encode()
+    production_mode = os.getenv("STEGALIGHT_PRODUCTION_MODE", "").strip() == "1"
+    enable_optibridge = os.getenv("STEGALIGHT_ENABLE_OPTIBRIDGE", "").strip() == "1"
+    if production_mode:
+        if any(len(secret) < 24 for secret in (admin_key, registry_token or "", tenant_key.decode("utf-8", errors="ignore"))):
+            raise RuntimeError(
+                "STEGALIGHT_PRODUCTION_MODE=1 requires STEGALIGHT_ADMIN_KEY, "
+                "STEGALIGHT_REGISTRY_TOKEN, and STEGALIGHT_TENANT_KEY to each be at least 24 characters"
+            )
     store = AdminStore(registry.path)
     webhooks = WebhookDispatcher(store)
     app.state.admin_store = store
@@ -167,7 +176,15 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
     if origins:
         app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET"])
     app.add_middleware(_UploadSizeLimitMiddleware)
-    install_admin(app, store, registry, admin_key, tenant_key, webhooks)
+    install_admin(app, store, registry, admin_key, tenant_key, webhooks, evidence_signing_key)
+
+    def _require_demo_enabled() -> None:
+        if production_mode:
+            raise HTTPException(403, "Demo routes are disabled in production mode")
+
+    def _require_optibridge_enabled() -> None:
+        if production_mode and not enable_optibridge:
+            raise HTTPException(403, "OptiBridge is disabled in production mode")
 
     @app.get("/", include_in_schema=False)
     @app.get("/admin", include_in_schema=False)
@@ -175,18 +192,26 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
     @app.get("/verify-leak", include_in_schema=False)
     @app.get("/optibridge", include_in_schema=False)
     def page(request: Request) -> FileResponse:
-        return FileResponse(STATIC / f"{request.url.path.strip('/') or 'index'}.html")
+        route_path = request.url.path.strip('/') or 'index'
+        if route_path == 'demo-screen':
+            _require_demo_enabled()
+        elif route_path == 'optibridge':
+            _require_optibridge_enabled()
+        return FileResponse(STATIC / f"{route_path}.html")
 
     @app.get("/web_sdk/stegalight-sdk.js", include_in_schema=False)
     def sdk() -> FileResponse:
+        _require_demo_enabled()
         return FileResponse(SDK, media_type="application/javascript")
 
     @app.get('/cinema-demo', include_in_schema=False)
     def cinema_demo() -> FileResponse:
+        _require_demo_enabled()
         return FileResponse(STATIC / 'cinema.html')
 
     @app.get('/api/cinema/reference')
     def cinema_reference() -> Response:
+        _require_demo_enabled()
         try:
             return Response(video_pipeline.demo_video(), media_type='video/mp4')
         except RuntimeError as exc:
@@ -194,6 +219,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
 
     @app.get('/api/cinema/presets')
     def cinema_presets() -> dict:
+        _require_demo_enabled()
         return {preset: {'user_id': user, 'machine_name': machine, 'label': label}
                 for preset, (user, machine, label) in video_pipeline.PRESETS.items()}
 
@@ -208,7 +234,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
                            "multitile_holdout_marked_count": 200}}
 
     def require_registry_token(request: Request) -> None:
-        if registry_token and not valid_bearer(request, registry_token):
+        if (production_mode and not registry_token) or (registry_token and not valid_bearer(request, registry_token)):
             raise HTTPException(401, "Invalid registry token", headers={"WWW-Authenticate": "Bearer"})
 
     def tenant_seat(request: Request, user_id: int, machine_name: str) -> tuple[int, str, str]:
@@ -336,6 +362,8 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
             content = _read_upload(file, IMAGE_LIMIT)
             try:
                 result = request.app.state.service.decode_uploaded_image(content, crop.quad_points, crop.target_size)
+            except ServiceBusyError as exc:
+                raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             return record_confirmed(video_pipeline.label_cinema_payload(result), content, file, "image", received,
@@ -358,6 +386,8 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
             try:
                 result = video_pipeline.decode_leaked_video(content, request.app.state.service,
                                                            crop.quad_points, crop.target_size)
+            except ServiceBusyError as exc:
+                raise HTTPException(503, str(exc), headers={"Retry-After": "5"}) from exc
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             return record_confirmed(result, content, file, "video", received, investigator_note, source_channel)
@@ -373,7 +403,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
         timestamp_min: Annotated[int | None, Form(ge=0, le=0xffff)] = None,
         file: UploadFile | None = None,
     ) -> Response:
-        if tenant_key:
+        if production_mode or tenant_key:
             raise HTTPException(403, "The public cinema simulation is available in unsealed demo mode")
         service = request.app.state.service
         user, machine, _ = video_pipeline.PRESETS[preset]
@@ -399,6 +429,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
 
     @app.post("/api/optibridge/encode")
     def encode_bridge(body: Message | ProMessage) -> dict:
+        _require_optibridge_enabled()
         try:
             if isinstance(body, ProMessage):
                 if (body.message is None) == (body.file_b64 is None):
@@ -416,6 +447,7 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
         video: UploadFile | None = None,
         mode: Annotated[Literal['qr', 'pro'], Form()] = 'qr',
     ) -> dict:
+        _require_optibridge_enabled()
         if bool(files) == bool(video) or (files and len(files) > MAX_FRAME_UPLOADS):
             raise HTTPException(422, "Upload up to 80 images or one video")
         try:
@@ -443,6 +475,9 @@ def create_app(registry_path: Path | None = None) -> FastAPI:
 
     @app.websocket('/api/optibridge/live')
     async def live_bridge(socket: WebSocket) -> None:
+        if production_mode and not enable_optibridge:
+            await socket.close(code=1008)
+            return
         origin = socket.headers.get('origin')
         if origin and origin != f'{"https" if socket.url.scheme == "wss" else "http"}://{socket.url.netloc}':
             await socket.close(code=1008)

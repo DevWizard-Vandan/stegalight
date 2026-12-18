@@ -1,0 +1,23 @@
+# StegaLight HTTPS Reverse-Proxy Configuration (Caddy v2)
+# Replace stegalight.corp.internal with your pilot DNS hostname.
+
+stegalight.corp.internal {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    request_body {
+        max_size 100MB
+    }
+
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Host {host}
+    }
+}

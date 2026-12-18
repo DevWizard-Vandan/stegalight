@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import math
 import time
 from collections.abc import Iterator
@@ -18,8 +19,10 @@ from decoder_api.scale_probe import (BROADCAST_SCALES, EXTENDED_PRESENCE, EXTEND
                                      FAST_SCALES, MIN_VISIBLE_TILE_SIDE, _decision, radial_scale_hints,
                                      rectified_scale_anchors, scale_schedule)
 from decoder_api.screen_detector import detect_screen_quad
-from decoder_api.service import (ScaleAttempt, StegaLightService, _accepted, png_bytes, rectify_screen,
-                                 scaled_sample, screen_size_at_width)
+from decoder_api.service import (ScaleAttempt, ServiceBusyError, StegaLightService, _accepted, png_bytes,
+                                 rectify_screen, scaled_sample, screen_size_at_width)
+
+LOG = logging.getLogger(__name__)
 from steganet_ml.capture_geometry import unwarp_capture_tiles
 
 from .jnd_mask import apply_cinema_watermark, compute_studio_quality_metrics
@@ -192,23 +195,29 @@ def _accumulate_fields(service: StegaLightService, frames: list[np.ndarray], att
         return coherent_readout(pipeline, colors, masks, len(inputs), radius)
 
     with service._model_lock:
-        pipeline._sync_references()
-        matrix = torch.as_tensor(attempt.result.homography_matrix, device=service.device)[None]
-        grouped = (radius == 4 and len(frames) >= 16 and attempt.result.pilot_zscore >= 8.5
-                   and attempt.result.in_band_ratio >= 1.45)
-        if grouped:
-            # Interleave across time so a shot or glare flash cannot dominate one group.
-            groups = [frames[index::4] for index in range(4)]
-            combined, shifts, weights, fields = readout([_average_frames(group) for group in groups])
-            grouped = combined.pilot >= 8.5 and combined.energy >= 1.45
-        if not grouped:
-            combined, shifts, weights, fields = readout(frames)
-        decision = _decision(pipeline, combined.logits, combined.confidences, matrix,
-            attempt.result.presence_probability, combined.pilot, combined.energy, folded=True)
-        diagnostic = _pilot_diagnostic(fields, weights, shifts, pipeline.decoder.pilot_spectrum)
-        if grouped:
-            pooled = sum(len(group) for group, weight in zip(groups, weights.tolist()) if weight > 0)
-            diagnostic = TemporalDiagnostic(None, diagnostic.field, 0, diagnostic.frame_weight_min, pooled, len(groups))
+        try:
+            pipeline._sync_references()
+            matrix = torch.as_tensor(attempt.result.homography_matrix, device=service.device)[None]
+            grouped = (radius == 4 and len(frames) >= 16 and attempt.result.pilot_zscore >= 8.5
+                       and attempt.result.in_band_ratio >= 1.45)
+            if grouped:
+                # Interleave across time so a shot or glare flash cannot dominate one group.
+                groups = [frames[index::4] for index in range(4)]
+                combined, shifts, weights, fields = readout([_average_frames(group) for group in groups])
+                grouped = combined.pilot >= 8.5 and combined.energy >= 1.45
+            if not grouped:
+                combined, shifts, weights, fields = readout(frames)
+            decision = _decision(pipeline, combined.logits, combined.confidences, matrix,
+                attempt.result.presence_probability, combined.pilot, combined.energy, folded=True)
+            diagnostic = _pilot_diagnostic(fields, weights, shifts, pipeline.decoder.pilot_spectrum)
+            if grouped:
+                pooled = sum(len(group) for group, weight in zip(groups, weights.tolist()) if weight > 0)
+                diagnostic = TemporalDiagnostic(None, diagnostic.field, 0, diagnostic.frame_weight_min, pooled, len(groups))
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            LOG.warning("CUDA out of memory during video field accumulation; cleared GPU cache", exc_info=True)
+            raise ServiceBusyError("GPU memory exhausted during video decode; retry shortly") from exc
     return ScaleAttempt(decision, scale, attempt.sample), diagnostic
 
 
@@ -317,6 +326,18 @@ def decode_leaked_video(data: bytes, service: StegaLightService, quad_points: li
         raise ValueError('Video dimensions must be at least 256 pixels on each side')
     if target_size is not None and quad_points is None:
         raise ValueError('Target size requires screen corners')
+    try:
+        return _decode_leaked_video_frames(frames, service, started, quad_points, target_size)
+    except torch.cuda.OutOfMemoryError as exc:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        LOG.warning("CUDA out of memory during video decode; cleared GPU cache", exc_info=True)
+        raise ServiceBusyError("GPU memory exhausted during video decode; retry shortly") from exc
+
+
+def _decode_leaked_video_frames(frames: list[np.ndarray], service: StegaLightService, started: float,
+                                quad_points: list | None, target_size: tuple[int, int] | None) -> dict:
+    reference = frames[0]
     middle = frames[len(frames) // 2]
     single = service._attempt(scaled_sample(middle, 1.), 1., decide=False)
     auto = None

@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use StegaLight, please cite this repository and include the exact commit or release."
+title: "StegaLight: optical screen watermarking and forensic attribution"
+type: software
+authors:
+  - family-names: Sharma
+    given-names: Vandan
+repository-code: "https://github.com/DevWizard-Vandan/stegalight"
+license: Apache-2.0
+abstract: "Research software for low-visibility optical screen watermarking, screen-to-camera modelling, and forensic attribution experiments."
+

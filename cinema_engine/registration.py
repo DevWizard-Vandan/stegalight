@@ -1,9 +1,15 @@
 """Camera motion estimation for bezel-framed and close-up video captures."""
 
+import threading
+
 import cv2
 import numpy as np
 
 from decoder_api.screen_detector import detect_screen_quad
+
+_ORB_LOCK = threading.Lock()
+if cv2.ocl.haveOpenCL():
+    cv2.ocl.setUseOpenCL(False)
 
 
 def _working_size(frame: np.ndarray, limit: int) -> tuple[int, int]:
@@ -144,21 +150,33 @@ def stabilize_perimeter(frames: list[np.ndarray]) -> tuple[list[np.ndarray], int
     h, w = frames[0].shape[:2]
     border = np.full((height, width), 255, np.uint8)
     border[round(height*.15):round(height*.85), round(width*.15):round(width*.85)] = 0
-    orb = cv2.ORB_create(nfeatures=850, fastThreshold=12, edgeThreshold=18)
-    anchor_gray = _gray(frames[0], size)
-    anchor_points, anchor = orb.detectAndCompute(anchor_gray, border)
+    anchor_gray = np.ascontiguousarray(_gray(frames[0], size), dtype=np.uint8)
+    with _ORB_LOCK:
+        prev_threads = cv2.getNumThreads()
+        cv2.setNumThreads(0)
+        try:
+            orb = cv2.ORB_create(nfeatures=850, fastThreshold=12, edgeThreshold=18)
+            anchor_points, anchor = orb.detectAndCompute(anchor_gray, border)
+        finally:
+            cv2.setNumThreads(prev_threads)
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     scale = np.diag([width/w, height/h, 1.])
     inverse = np.diag([w/width, h/height, 1.])
     result = [frames[0]]
     corrected = 0
     for frame in frames[1:]:
-        gray = _gray(frame, size)
+        gray = np.ascontiguousarray(_gray(frame, size), dtype=np.uint8)
         difference = cv2.absdiff(anchor_gray, gray)
         if cv2.mean(difference)[0] <= 1.25 and cv2.mean(difference, mask=border)[0] <= 1.25:
             result.append(frame)
             continue
-        points, descriptors = orb.detectAndCompute(gray, border)
+        with _ORB_LOCK:
+            prev_threads = cv2.getNumThreads()
+            cv2.setNumThreads(0)
+            try:
+                points, descriptors = orb.detectAndCompute(gray, border)
+            finally:
+                cv2.setNumThreads(prev_threads)
         if anchor is None or descriptors is None or len(descriptors) < 2:
             continue
         pairs = matcher.knnMatch(anchor, descriptors, k=2)

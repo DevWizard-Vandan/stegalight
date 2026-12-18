@@ -1,0 +1,31 @@
+services:
+  stegalight:
+    build: .
+    image: stegalight-server:phase11
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      STEGALIGHT_REGISTRY_PATH: /app/data/desktop_registry.sqlite3
+      STEGALIGHT_PRODUCTION_MODE: "1"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - stegalight_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # Uncomment on hosts with NVIDIA Container Toolkit for CUDA GPU acceleration:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  stegalight_data:

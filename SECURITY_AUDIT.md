@@ -1,6 +1,6 @@
 # StegaLight Security & Production Architecture Audit
 
-**Target:** `C:\Users\VANDAN\Projects\stegalight`  
+**Target:** `<repository-root>`
 **Audit Scope:** Pre-pilot security, Windows endpoint stability, cryptographic seal, SIEM webhook, and multi-seat concurrency audit for a 10–50 seat private-network Windows enterprise B2B pilot.  
 **Audit Mode:** Read-only code audit (no source files modified; protected ML core `/steganet_ml/`, `/core_crypto_ecc/`, `artifacts/steganet_phase3.pt`, and `artifacts/phase3_metrics.json` preserved untouched).
 

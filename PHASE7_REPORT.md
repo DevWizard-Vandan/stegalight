@@ -261,7 +261,7 @@ The resumed automatic replay used the original bytes and the upload APIs. It rec
 Start the local server on the ROG Strix. Open the cinema page in Chrome or Edge on the laptop.
 
 ```powershell
-Set-Location 'C:\Users\VANDAN\Projects\stegalight'
+Set-Location '<repository-root>'
 .\.venv\Scripts\python.exe run_server.py --host 127.0.0.1 --port 8000
 ```
 

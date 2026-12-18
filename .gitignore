@@ -5,3 +5,27 @@ __pycache__/
 artifacts/
 /dist/
 /stegalight_agent.json
+
+# Local secrets and deployment state
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.pt
+*.pth
+*.exe
+*.spec
+*.bak
+/stegalight_agent.json
+build/
+*.egg-info/

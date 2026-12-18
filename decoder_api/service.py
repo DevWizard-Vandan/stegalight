@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import logging
 import math
 import threading
 import time
@@ -21,10 +22,16 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from core_crypto_ecc.payload import IST, StegaPayload, machine_name_to_id, timestamp_min_to_datetime
 from steganet_ml.model import DecodeResult, StegaNetPipeline
 
-from .display_fold import DisplayFold, MIN_GLASS_WIDTH, fold_display
+from .display_fold import DisplayFold, MIN_GLASS_WIDTH, fold_display, fold_display_piecewise
 from .scale_probe import (BROADCAST_SCALES, EXTENDED_PRESENCE, EXTENDED_SCALES, FAST_SCALES, MIN_VISIBLE_TILE_SIDE,
                           fast_scale_probe, radial_scale_hints, rectified_scale_anchors, scale_schedule)
 from .screen_detector import detect_screen_quad, screen_target_size
+
+LOG = logging.getLogger(__name__)
+
+
+class ServiceBusyError(RuntimeError):
+    """Raised when GPU memory is temporarily exhausted during inference."""
 
 CHECKPOINT = Path(__file__).resolve().parents[1] / "artifacts" / "steganet_phase3.pt"
 TILE_SIZE = 256
@@ -161,18 +168,101 @@ class StegaLightService:
     ) -> dict:
         started = time.perf_counter()
         image = read_rgb_image(data)
-        if quad_points is not None:
-            rectified = rectify_screen(image, quad_points, target_size)
-            corners = np.asarray(quad_points) * [image.shape[1] - 1, image.shape[0] - 1]
-            glass_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
-            working = None
-            if target_size is None and rectified.shape[1] > 1024:
-                size = screen_size_at_width((rectified.shape[1], rectified.shape[0]), 1024)
-                working = rectify_screen(image, quad_points, size)
-            return self.decode_image(rectified, started=started, manual=True, working=working, glass_width=glass_width)
-        if target_size is not None:
-            raise ValueError("Target size requires screen corners")
-        return self.decode_image(image, started=started)
+        try:
+            if quad_points is not None:
+                rectified = rectify_screen(image, quad_points, target_size)
+                corners = np.asarray(quad_points) * [image.shape[1] - 1, image.shape[0] - 1]
+                glass_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
+                working = None
+                if target_size is None and rectified.shape[1] > 1024:
+                    size = screen_size_at_width((rectified.shape[1], rectified.shape[0]), 1024)
+                    working = rectify_screen(image, quad_points, size)
+                return self.decode_image(rectified, started=started, manual=True, working=working, glass_width=glass_width)
+            if target_size is not None:
+                raise ValueError("Target size requires screen corners")
+            verdict = self.decode_image(image, started=started)
+            if not verdict["detected"]:
+                rotated = self._decode_rotated_orientations(image, started=started)
+                if rotated is not None:
+                    return rotated
+            return verdict
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            LOG.warning("CUDA out of memory during image decode; cleared GPU cache", exc_info=True)
+            raise ServiceBusyError("GPU memory exhausted during decode; retry shortly") from exc
+
+    @torch.no_grad()
+    def _camera_probe(self, raster, hints, *, rectified=False):
+        # A one-percent scale error accumulates across four tiles.
+        probes = []
+        for scale in dict.fromkeys((*hints[:1], .53, .54, .52, .62, .624)):
+            if round(min(raster.shape[:2]) * scale) < 512:
+                continue
+            candidate = self._attempt(scaled_sample(raster, scale, preserve_tiles=rectified), scale)
+            if _accepted(candidate.result):
+                return candidate
+            if candidate.result.pilot_zscore >= 4.7 and candidate.result.in_band_ratio >= 1.14:
+                probes.append(candidate)
+        if probes:
+            best = max(probes, key=lambda c: c.result.pilot_zscore)
+            # A three-tile window limits perspective drift on split screens.
+            for side in (768, 896, 1024):
+                registered = self._attempt(center_window(best.sample, side, side), best.scale, register=True)
+                if _accepted(registered.result):
+                    return registered
+        return None
+
+    def _decode_rotated_orientations(self, image: np.ndarray, *, started: float) -> dict | None:
+        height, width = image.shape[:2]
+        rotations = (
+            ((90, cv2.ROTATE_90_CLOCKWISE), (270, cv2.ROTATE_90_COUNTERCLOCKWISE), (180, cv2.ROTATE_180))
+            if height > width
+            else ((180, cv2.ROTATE_180), (90, cv2.ROTATE_90_CLOCKWISE), (270, cv2.ROTATE_90_COUNTERCLOCKWISE))
+        )
+        for angle, code in rotations:
+            oriented = cv2.rotate(image, code)
+            hints = radial_scale_hints(oriented, self._color_direction)
+            if max(height, width) >= 2400:
+                fast = self._camera_probe(oriented, hints)
+                if fast:
+                    return self._verdict(fast, started, "full_frame", None,
+                                         scale_hint=next(iter(hints), None), rotation_deg=angle)
+            screen = detect_screen_quad(oriented)
+            if screen is not None:
+                corners = np.asarray(screen.points) * [oriented.shape[1] - 1, oriented.shape[0] - 1]
+                observed_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
+                native = rectify_screen(oriented, screen.points, screen.target_size)
+                if max(oriented.shape[:2]) >= 2400:
+                    native_hints = radial_scale_hints(native, self._color_direction)
+                    fast = self._camera_probe(native, native_hints, rectified=True)
+                    if fast:
+                        return self._verdict(fast, started, "auto_screen", screen.points,
+                                             scale_hint=next(iter(native_hints), None),
+                                             rectification=screen.target_size, rotation_deg=angle)
+                full_display = self._try_display_fold(native, observed_width, allow_piecewise=False)
+                if full_display is not None and _accepted(full_display.result):
+                    verdict = self._verdict(
+                        full_display, started, "auto_screen", screen.points,
+                        rectification=screen.target_size, rotation_deg=angle,
+                    )
+                    return verdict
+                size = screen_size_at_width(screen.target_size, 1024) if screen.target_size[0] > 1024 else screen.target_size
+                raster = native if size == screen.target_size else rectify_screen(oriented, screen.points, size)
+                cropped_hints = radial_scale_hints(raster, self._color_direction)
+                cropped = self._screen_scales(raster, cropped_hints, preserve_tiles=True)
+                if cropped and _accepted(cropped[0].result):
+                    return self._verdict(
+                        cropped[0], started, "auto_screen", screen.points,
+                        scale_hint=next(iter(cropped_hints), None), rectification=size, rotation_deg=angle,
+                    )
+            attempts = self._screen_scales(oriented, hints)
+            if attempts and _accepted(attempts[0].result):
+                return self._verdict(
+                    attempts[0], started, "full_frame", None,
+                    scale_hint=next(iter(hints), None), rotation_deg=angle,
+                )
+        return None
 
     @torch.no_grad()
     def decode_image(self, image: np.ndarray, *, started: float | None = None, manual: bool = False,
@@ -184,6 +274,13 @@ class StegaLightService:
         started = time.perf_counter() if started is None else started
         primary_raster = working if working is not None else image
         hints = radial_scale_hints(primary_raster, self._color_direction)
+        camera = max(image.shape[:2]) >= 2400
+        if camera:
+            fast = self._camera_probe(primary_raster, hints, rectified=manual)
+            if fast:
+                return self._verdict(fast, started, "manual" if manual else "full_frame", None,
+                                     scale_hint=next(iter(hints), None),
+                                     rectification=primary_raster.shape[1::-1] if manual else None)
         primary = [self._attempt(scaled_sample(primary_raster, 1., preserve_tiles=manual), 1.)]
         hint = next(iter(hints), None)
         best = primary[0]
@@ -195,9 +292,15 @@ class StegaLightService:
         full_display = None
         if manual and not _accepted(best.result):
             size = (image.shape[1], image.shape[0])
-            full_display = self._try_display_fold(image, size[0] if glass_width is None else glass_width)
+            glass = size[0] if glass_width is None else glass_width
+            full_display = self._try_display_fold(image, glass)
             if full_display is not None and _accepted(full_display.result):
                 return self._verdict(full_display, started, mode, auto_quad, rectification=size)
+            if working is not None:
+                working_display = self._try_display_fold(working, glass)
+                if working_display is not None and _accepted(working_display.result):
+                    return self._verdict(working_display, started, mode, auto_quad,
+                                         rectification=(working.shape[1], working.shape[0]))
             primary = self._screen_scales(primary_raster, hints, preserve_tiles=True, initial=best)
             best = primary[0]
         if not _accepted(best.result) and not manual:
@@ -207,6 +310,13 @@ class StegaLightService:
                 corners = np.asarray(auto_quad) * [image.shape[1] - 1, image.shape[0] - 1]
                 observed_width = float(np.linalg.norm(corners[[1, 2]] - corners[[0, 3]], axis=1).max())
                 native = rectify_screen(image, auto_quad, screen.target_size)
+                if max(image.shape[:2]) >= 2400:
+                    native_hints = radial_scale_hints(native, self._color_direction)
+                    fast = self._camera_probe(native, native_hints, rectified=True)
+                    if fast:
+                        return self._verdict(fast, started, "auto_screen", screen.points,
+                                             scale_hint=next(iter(native_hints), None),
+                                             rectification=screen.target_size, rotation_deg=0)
                 full_display = self._try_display_fold(native, observed_width)
                 if full_display is not None and _accepted(full_display.result):
                     return self._verdict(full_display, started, "auto_screen", auto_quad,
@@ -216,6 +326,11 @@ class StegaLightService:
                     sizes.insert(0, screen_size_at_width(screen.target_size, 1024))
                 for size in sizes:
                     raster = native if size == screen.target_size else rectify_screen(image, auto_quad, size)
+                    if size != screen.target_size:
+                        working_display = self._try_display_fold(raster, observed_width)
+                        if working_display is not None and _accepted(working_display.result):
+                            return self._verdict(working_display, started, "auto_screen", auto_quad,
+                                                 rectification=size)
                     cropped_hints = radial_scale_hints(raster, self._color_direction)
                     cropped = self._screen_scales(raster, cropped_hints, preserve_tiles=True)
                     cropped_hint = next(iter(cropped_hints), None)
@@ -263,7 +378,8 @@ class StegaLightService:
         return self._verdict(best, started, mode, auto_quad, scale_hint=best_hint, rectification=rectification,
                              display_attempt=full_display)
 
-    def _try_display_fold(self, raster: np.ndarray, observed_width: float) -> ScaleAttempt | None:
+    def _try_display_fold(self, raster: np.ndarray, observed_width: float,
+                          *, allow_piecewise: bool = True) -> ScaleAttempt | None:
         height, width = raster.shape[:2]
         if min(observed_width, width) < MIN_GLASS_WIDTH or height < 384:
             return None
@@ -275,6 +391,15 @@ class StegaLightService:
         hints = radial_scale_hints(raster, self._color_direction)
         with self._model_lock:
             fold = fold_display(self.pipeline, raster, self.device, hints)
+            if allow_piecewise and not _accepted(fold.result) and raster.shape[1] >= 1024 and raster.shape[0] >= 512:
+                piecewise = fold_display_piecewise(
+                    self.pipeline, raster, self.device, hints, rigid_scale=fold.scale,
+                )
+                if piecewise is not None and (
+                    _accepted(piecewise.result)
+                    or piecewise.result.pilot_zscore > fold.result.pilot_zscore
+                ):
+                    fold = piecewise
         return ScaleAttempt(fold.result, fold.scale * raster.shape[1] / width, raster, fold)
 
     def _screen_scales(self, image: np.ndarray, hints: tuple[float, ...], *, preserve_tiles: bool = False,
@@ -374,7 +499,8 @@ class StegaLightService:
 
     def _verdict(self, attempt: ScaleAttempt, started: float, crop_mode: str, auto_quad: list[list[float]] | None,
                  diagnostic_field: np.ndarray | None = None, *, scale_hint: float | None = None,
-                 rectification: tuple[int, int] | None = None, display_attempt: ScaleAttempt | None = None) -> dict:
+                 rectification: tuple[int, int] | None = None, display_attempt: ScaleAttempt | None = None,
+                 rotation_deg: int = 0) -> dict:
         result, scale, sample = attempt.result, attempt.scale, attempt.sample
         detected = _accepted(result)
         payload = result.decoded_payload if detected else None
@@ -425,6 +551,7 @@ class StegaLightService:
                 "processing_ms": round((time.perf_counter() - started) * 1000, 1),
                 "device": self.device_label,
                 "decoder_mode": "single-tile" if min(sample.shape[:2]) == TILE_SIZE else "multi-tile",
+                "applied_rotation_deg": rotation_deg,
                 "display_fold": display_metrics,
             },
             "residual_heatmap_b64": base64.b64encode(heatmap).decode("ascii"),

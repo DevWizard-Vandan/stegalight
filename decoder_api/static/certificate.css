@@ -1,7 +1,9 @@
 :root{color-scheme:light;font-family:system-ui,sans-serif;color:#172437;background:#edf1f6;line-height:1.4}
 body{margin:0}main{box-sizing:border-box;max-width:850px;margin:22px auto;padding:26px clamp(16px,5vw,46px);background:white}
 .toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
-.toolbar a{color:#15524b}.toolbar button{font:inherit;font-weight:650;padding:8px 12px;background:#15524b;color:white;border:0;border-radius:5px;cursor:pointer}
+.toolbar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.toolbar a{color:#15524b}.toolbar button,.toolbar a.button{font:inherit;font-weight:650;padding:8px 12px;background:#15524b;color:white;border:0;border-radius:5px;cursor:pointer;text-decoration:none}
+.toolbar a.button.secondary{background:#edf1f6;color:#15524b;border:1px solid #b8c6d4}
 header{border-bottom:3px solid #15524b;padding-bottom:10px}
 h1{font-size:clamp(1.15rem,3vw,1.65rem);line-height:1.2;margin:0}
 .case{font:700 1rem ui-monospace,monospace;margin:7px 0 0;color:#15524b}

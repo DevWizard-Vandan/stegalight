@@ -23,6 +23,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from core_crypto_ecc.payload import IST
 from .admin_store import AdminStore
 from .crypto_tenant import SEAL, seat_token
+from .evidence_bundle import build_evidence_bundle
 from .registry import DesktopRegistry, IdentityCollision
 from .siem_webhook import WebhookDispatcher
 
@@ -184,23 +185,55 @@ def register_identity(registry: DesktopRegistry, identity: DesktopIdentity, *, p
 
 
 def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, key: str,
-                  tenant_key: bytes, webhooks: WebhookDispatcher) -> None:
+                  tenant_key: bytes, webhooks: WebhookDispatcher,
+                  evidence_signing_key: bytes = b"") -> None:
     router = APIRouter(prefix=ADMIN_PREFIX)
     secret = key.encode()
     limiter = _AuthRateLimiter()
+    session_lock = threading.Lock()
+    session_epoch = 1
+    revoked_tokens: dict[str, int] = {}
 
     def signature(value: str) -> str:
         return hmac.digest(secret, b"stegalight/admin/session/v1/" + value.encode(), "sha256").hex()
 
+    def _parse_cookie(raw_value: str) -> tuple[int, int, str, str] | None:
+        if len(raw_value) > 180:
+            return None
+        parts = raw_value.split(".")
+        if len(parts) != 4:
+            return None
+        epoch_s, expiry_s, nonce, digest = parts
+        if not (re.fullmatch(r"[0-9]{1,9}", epoch_s) and re.fullmatch(r"[0-9]{1,12}", expiry_s) and nonce):
+            return None
+        return int(epoch_s), int(expiry_s), nonce, digest
+
     def valid_session(request: Request) -> bool:
-        value = request.cookies.get(COOKIE, "")
-        if len(value) > 150:
+        parsed = _parse_cookie(request.cookies.get(COOKIE, ""))
+        if parsed is None:
             return False
-        expiry, separator, rest = value.partition(".")
-        nonce, dot, digest = rest.partition(".")
-        return bool(separator and dot and re.fullmatch(r"[0-9]{1,12}", expiry)
-                    and int(expiry) > time.time() and hmac.compare_digest(
-                        digest.encode(), signature(f"{expiry}.{nonce}").encode()))
+        epoch, expiry, nonce, digest = parsed
+        now = time.time()
+        if expiry <= now:
+            return False
+        with session_lock:
+            if epoch != session_epoch:
+                return False
+            if nonce in revoked_tokens:
+                return False
+        return hmac.compare_digest(digest.encode(), signature(f"{epoch}.{expiry}.{nonce}").encode())
+
+    def _revoke_request_cookie(request: Request) -> None:
+        parsed = _parse_cookie(request.cookies.get(COOKIE, ""))
+        if parsed is None:
+            return
+        _, expiry, nonce, _ = parsed
+        now = int(time.time())
+        with session_lock:
+            stale = [token for token, exp in revoked_tokens.items() if exp <= now]
+            for token in stale:
+                revoked_tokens.pop(token, None)
+            revoked_tokens[nonce] = expiry
 
     def require_admin(request: Request) -> None:
         if not key and not tenant_key:
@@ -296,7 +329,9 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
                                         headers={"Retry-After": str(retry_after)})
                 raise HTTPException(401, "Invalid admin key", headers={"WWW-Authenticate": "Bearer"})
             limiter.reset(client_ip)
-            value = f"{int(time.time()) + SESSION_SECONDS}.{secrets.token_urlsafe(24)}"
+            with session_lock:
+                epoch = session_epoch
+            value = f"{epoch}.{int(time.time()) + SESSION_SECONDS}.{secrets.token_urlsafe(24)}"
             response.set_cookie(COOKIE, f"{value}.{signature(value)}", max_age=SESSION_SECONDS,
                                 path="/", httponly=True, secure=_request_scheme(request) == "https",
                                 samesite="strict")
@@ -304,9 +339,20 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
 
     @router.post("/logout")
     def logout(request: Request, response: Response) -> dict:
+        _revoke_request_cookie(request)
         response.delete_cookie(COOKIE, path="/", httponly=True, secure=_request_scheme(request) == "https",
                                samesite="strict")
         return {"authenticated": False}
+
+    @router.post("/logout-all")
+    def logout_all(request: Request, response: Response) -> dict:
+        nonlocal session_epoch
+        with session_lock:
+            session_epoch += 1
+            revoked_tokens.clear()
+        response.delete_cookie(COOKIE, path="/", httponly=True, secure=_request_scheme(request) == "https",
+                               samesite="strict")
+        return {"authenticated": False, "sessions_revoked": True}
 
     @router.get("/fleet")
     def fleet(request: Request) -> dict:
@@ -389,6 +435,17 @@ def install_admin(app: FastAPI, store: AdminStore, registry: DesktopRegistry, ke
             ),
         })
 
+    @router.get("/incidents/{case_id}/bundle")
+    def evidence_bundle(case_id: str, request: Request) -> JSONResponse:
+        evidence = incident(case_id)
+        digest = getattr(getattr(request.app.state, "service", None), "checkpoint_sha256", None)
+        signing_key = evidence_signing_key or tenant_key
+        bundle = build_evidence_bundle(evidence, checkpoint_sha256=digest, signing_key=signing_key)
+        return JSONResponse(
+            bundle,
+            headers={"Content-Disposition": f'attachment; filename="{case_id}-evidence-bundle.json"'},
+        )
+
     app.include_router(router)
 
 
@@ -412,7 +469,7 @@ def render_certificate(evidence: dict) -> str:
 <title>{case['case_id']} · StegaLight Forensic Certificate</title>
 <link rel="stylesheet" href="/static/certificate.css"><script src="/static/certificate.js" defer></script>
 </head><body><main>
-<div class="toolbar"><a href="/admin">Admin console</a><button id="print" type="button">Print / Save as PDF</button></div>
+<div class="toolbar"><a href="/admin">Admin console</a><div class="toolbar-actions"><a class="button secondary" href="/api/admin/incidents/{case['case_id']}/bundle" download>Export Signed JSON Bundle</a><button id="print" type="button">Print / Save as PDF</button></div></div>
 <header><h1>STEGALIGHT FORENSIC ATTRIBUTION CERTIFICATE</h1><p class="case">{case['case_id']}</p>{seal}</header>
 <section><h2>Attribution and timestamps</h2><dl>
 <dt>Attributed user</dt><dd>{case['display_name']} · ID {case['user_id']}</dd>

@@ -20,12 +20,35 @@ from .admin_store import AdminStore
 LOG = logging.getLogger(__name__)
 
 
+DELIVERY_WALL_TIMEOUT_S = 6.0
+
+
 @dataclass(frozen=True, repr=False)
 class WebhookSettings:
     url: str
     secret: str
     authorization: str = ""
     trusted: bool = False
+
+
+def _allow_private_webhooks() -> bool:
+    return os.getenv("STEGALIGHT_WEBHOOK_ALLOW_PRIVATE", "").strip() == "1"
+
+
+def _validate_authorization(value: str) -> None:
+    if any(ord(char) < 32 or ord(char) >= 127 for char in value):
+        raise ValueError("Authorization must contain printable ASCII")
+
+
+def _validate_ip(raw_ip: str, *, allow_private: bool, trusted: bool) -> None:
+    address = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+    ip = getattr(address, "ipv4_mapped", None) or address
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        raise ValueError("Webhook destination IP is blocked (link-local/multicast/reserved)")
+    if ip.is_loopback and not trusted:
+        raise ValueError("Loopback webhook destinations must be set by the server operator")
+    if not ip.is_global and not trusted and not (allow_private and ip.is_private):
+        raise ValueError("The webhook destination is not public")
 
 
 def _destination(settings: WebhookSettings):
@@ -41,24 +64,45 @@ def _destination(settings: WebhookSettings):
 
 
 def post_webhook(settings: WebhookSettings, body: bytes, headers: dict[str, str]) -> int:
-    """Pin the resolved address and use the original hostname for TLS verification."""
+    """Pin resolved addresses, enforce wall-clock deadline, and authenticate TLS against url.hostname."""
     url = _destination(settings)
     port = url.port or (443 if url.scheme == "https" else 80)
+    allow_private = _allow_private_webhooks()
     hosts = socket.getaddrinfo(url.hostname, port, type=socket.SOCK_STREAM)
-    if not hosts or (not settings.trusted and any(not ipaddress.ip_address(address[4][0]).is_global
-                                                  for address in hosts)):
-        raise ValueError("The webhook destination is not public")
-    address = hosts[0][4][0]
+    if not hosts:
+        raise ValueError("The webhook destination did not resolve")
+    for entry in hosts:
+        _validate_ip(entry[4][0], allow_private=allow_private, trusted=settings.trusted)
+
+    deadline = time.monotonic() + DELIVERY_WALL_TIMEOUT_S
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    connection = connection_type(url.hostname, port, timeout=4)
-    # HTTPConnection.connect uses this factory. TLS still authenticates url.hostname.
-    connection._create_connection = lambda _, timeout, source: socket.create_connection((address, port), timeout, source)
-    try:
-        target = (url.path or "/") + ("?" + url.query if url.query else "")
-        connection.request("POST", target, body=body, headers=headers)
-        return connection.getresponse().status
-    finally:
-        connection.close()
+    target = (url.path or "/") + ("?" + url.query if url.query else "")
+    last_error: Exception | None = None
+    for entry in hosts:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Webhook delivery exceeded total wall-clock timeout")
+        address = entry[4][0]
+        timeout = max(0.5, min(4.0, remaining))
+        connection = connection_type(url.hostname, port, timeout=timeout)
+        # HTTPConnection.connect uses this factory. TLS still authenticates url.hostname.
+        connection._create_connection = (
+            lambda _, conn_timeout, source, addr=address: socket.create_connection((addr, port), conn_timeout, source)
+        )
+        try:
+            connection.request("POST", target, body=body, headers=headers)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Webhook delivery exceeded total wall-clock timeout")
+            if connection.sock is not None:
+                connection.sock.settimeout(max(0.25, remaining))
+            return connection.getresponse().status
+        except (OSError, http.client.HTTPException) as exc:
+            last_error = exc
+        finally:
+            connection.close()
+    assert last_error is not None
+    raise last_error
 
 
 class WebhookDispatcher:
@@ -69,6 +113,8 @@ class WebhookDispatcher:
                                         os.getenv("STEGALIGHT_WEBHOOK_AUTHORIZATION", ""), True)
         if self._settings.url:
             _destination(self._settings)
+        if self._settings.authorization:
+            _validate_authorization(self._settings.authorization)
         self._lock = threading.Lock()
         self._queue = Queue(maxsize=64)
         self._thread = None
@@ -81,21 +127,20 @@ class WebhookDispatcher:
             updated = WebhookSettings(url, (existing.secret if same_url else "") if secret is None else secret,
                                       (existing.authorization if same_url else "") if authorization is None else authorization,
                                       existing.trusted and same_url)
+            allow_private = _allow_private_webhooks()
             if url:
                 parsed = _destination(updated)
                 if not updated.trusted:
                     host = parsed.hostname
-                    if host == "localhost" or host.endswith(".local"):
+                    if host == "localhost" or (host.endswith(".local") and not allow_private):
                         raise ValueError("Private destinations must be set by the server operator")
                     try:
-                        address = ipaddress.ip_address(host)
+                        ipaddress.ip_address(host)
                     except ValueError:
                         pass  # DNS results are checked and pinned at delivery time.
                     else:
-                        if not address.is_global:
-                            raise ValueError("Private destinations must be set by the server operator")
-            if any(ord(char) < 32 or ord(char) >= 127 for char in updated.authorization):
-                raise ValueError("Authorization must contain printable ASCII")
+                        _validate_ip(host, allow_private=allow_private, trusted=False)
+            _validate_authorization(updated.authorization)
             self._settings = updated if url else replace(updated, secret="", authorization="")
 
     def status(self) -> dict:

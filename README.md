@@ -1,271 +1,174 @@
-# StegaLight - screen watermarking research prototype
+<div align="center">
 
-Deterministic screen watermark prototype: 64-bit payload, RS(16,8), and a
-periodic 256×256 RGB optical residual. Phase 2 adds randomized UI screen tensors
-and a pure-PyTorch differentiable camera channel. Phase 3 adds a trained hybrid
-encoder/rectifier/decoder, with measured accuracy limitations documented in
-`PHASE3_REPORT.md`. Phase 4 brings the trained model to a browser watermark
-demo and photo verification portal, alongside a visible QR packet demo.
+# StegaLight
 
-## Run the browser demo (Windows PowerShell)
+**Optical screen watermarking and forensic attribution — open research, built for the real world.**
 
-Install the dependencies below and place the Phase 3 checkpoint at
-`artifacts/steganet_phase3.pt`. Start the server from the project root.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
+[![Windows agent](https://img.shields.io/badge/Agent-Windows-0078D4.svg)](desktop_agent/)
+[![PyTorch](https://img.shields.io/badge/ML-PyTorch-EE4C2C.svg)](steganet_ml/)
+
+[Get started](#get-started) · [Architecture](#architecture) · [Research results](#research-results) · [Documentation](#documentation) · [Contribute](CONTRIBUTING.md)
+
+</div>
+
+---
+
+## Why StegaLight exists
+
+Digital access controls can restrict copying, but they cannot stop someone from pointing a camera at a screen. StegaLight explores another layer of defence: **encoding a low-visibility, machine-readable identity into displayed content so that an authorized investigator can attempt to recover its origin from a later photograph or video.**
+
+The project combines optical signal processing, error-correcting codes, neural screen-to-camera modelling, a Windows desktop overlay, and an on-premises forensic portal. It was developed from the ground up as a research and engineering project in Pune, India.
+
+This is not an EDR, antivirus, screen-capture blocker or replacement for DLP. It does not identify the person holding a camera; a successful decode associates a signal with an encoded identity under the system's enrollment and verification assumptions.
+
+## What you can build with it
+
+| Component | What it does |
+| :--- | :--- |
+| **Optical modem** | Encodes compact attribution data into a tiled, low-amplitude screen watermark with error correction. |
+| **StegaNet** | Models the screen-to-camera channel, aligns captures, and recovers watermark signals using learned and frequency-domain methods. |
+| **Windows agent** | Renders a desktop-wide adaptive overlay across monitors; the server-backed packaged agent does not require PyTorch on the endpoint. |
+| **Web SDK** | Adds watermark overlays to supported browser content. |
+| **Forensic portal** | Accepts authorized image/video uploads, displays diagnostics, and supports incident review, enrollment and evidence export. |
+| **Cinema engine** | Experiments with content-adaptive watermarking and temporal recovery from video captures. |
+| **OptiBridge** | Experimental optical transfer demos, including visible QR and optical packet modes, intended for authorized testing. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    I["Enrolled identity"] --> E["Payload & ECC"]
+    E --> M["StegaNet optical encoder"]
+    M --> W["Windows agent / Web SDK"]
+    W --> S["Marked display"]
+    S --> C["Camera photograph / video"]
+    C --> R["Screen detection & alignment"]
+    R --> F["Multi-tile / temporal recovery"]
+    F --> V["ECC & authentication checks"]
+    V --> P["Forensic portal"]
+    P --> Q["Incident review / signed evidence"]
+    P --> A["Optional SIEM webhook"]
+```
+
+Embedding and decoding are separate operations. The decoder does not require the original screen image. Multiple visible watermark tiles can contribute to a common signal estimate. Registration, authenticated tenant data, and evidence integrity are handled separately from optical detection.
+
+For the component map, trust boundaries, and intended deployment model, see [Architecture](docs/ARCHITECTURE.md).
+
+## Get started
+
+Use **Python 3.11** for the tested development environment. The core package also declares Python 3.10+ support. A CUDA-capable GPU is recommended for model inference and research benchmarks; CPU use is supported but can be much slower.
+
+### 1. Clone and install
+
+```powershell
+git clone https://github.com/DevWizard-Vandan/stegalight.git
+cd stegalight
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+On Linux/macOS, substitute `.venv/bin/python` for the Windows interpreter path. For CPU/CUDA-specific PyTorch installation, the pinned environment, and the desktop agent, see the [setup guide](docs/GETTING_STARTED.md).
+
+### 2. Try the classical optical codec without model weights
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_phase1.py -q
+```
+
+The classical codec and generated UI backgrounds are available directly from source. This is useful for evaluating the underlying optical ideas even without a trained model.
+
+### 3. Run the full local demo
+
+The full server requires the frozen Phase 3 checkpoint at `artifacts/steganet_phase3.pt`. For reproducing the recorded benchmarks and running the complete suite, also obtain `artifacts/phase3_metrics.json`. These files are distributed separately from source; check [release notes](docs/MODEL_CARD.md) for asset names, availability and SHA-256 values.
+
+Once the required checkpoint is installed:
 
 ```powershell
 .\.venv\Scripts\python.exe run_server.py
 ```
 
-Open the [command center](http://127.0.0.1:8000/). The
-[Project Helios demo](http://127.0.0.1:8000/demo-screen) applies the live
-watermark and can generate a cropped JPEG for simulated leak verification.
-The [verification portal](http://127.0.0.1:8000/verify-leak) accepts image
-uploads and supports manual four-corner screen cropping. The
-[OptiBridge demo](http://127.0.0.1:8000/optibridge) exchanges sample text
-through visible QR packets in photos or short video clips.
+Open [localhost:8000](http://127.0.0.1:8000/). Try the browser screen demo, photograph a **synthetic or otherwise authorized test screen**, and submit that photo in the verification portal. The [setup guide](docs/GETTING_STARTED.md) covers the Windows overlay and production configuration.
 
-See the [Phase 4 report](PHASE4_REPORT.md) for the laptop and phone walkthrough,
-checkpoint checksum, and API details. Run the Phase 4 integration suite with pytest.
+> Keep the demo on localhost. Before exposing a service to other users, configure authentication, independent secret keys, TLS, and a deployment-specific threat model.
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_phase4.py -q
+## Research results
+
+The following are **reported development measurements**, not independent certification, production SLAs, or universal guarantees.
+
+| Experiment | Observed result | Context |
+| :--- | :--- | :--- |
+| Phase 11.5 regression verification | **340/340 passing test IDs** | Combined runs matched fresh collection; no failures, errors or skips reported. |
+| Frozen core integrity | **23/23 SHA-256 checks matched** | Phase 1–3 reference files and artifacts preserved. |
+| 12 MP dark and split-screen photos | **1.28–1.68 s** in warm runs | Two selected photos on RTX 4050 Laptop GPU; initial dark run took 4.06 s. |
+| Real capture archive replay | **6/13 detected** | Includes difficult smartphone and messaging-compressed captures; seven misses remain. |
+| Phase 11.5 unmarked controls | **0/25 detected** | Finite sample; not proof of a zero population false-positive rate. |
+| Adaptive dark display, Phase 10 | **47.73 dB rendered PSNR** | Solid dark synthetic surface; PSNR is not a human perceptual certification. |
+| Packaged Windows agent, Phase 10 | **~28.48 MB** | Native overlay self-test passed at 1920×1200; build size varies. |
+
+Read [the Phase 11.5 report](PHASE115_REPORT.md), [Phase 11 report](PHASE11_REPORT.md), and [Phase 10 report](PHASE10_REPORT.md) for protocol, conditions and failed cases. The [evaluation guide](docs/EVALUATION.md) explains reporting conventions, reproduction, and limitations.
+
+### Where it still needs work
+
+- High glare, low optical support, difficult orientation and highly compressed captures can fail.
+- Screen detection and registration are not reliable for every display or camera.
+- Perceptibility depends on display type, brightness, content, viewing conditions and the observer.
+- An accepted optical payload is not, by itself, proof of who captured, copied, or distributed content.
+- There is no claim of immunity to deliberate removal, replay, collusion or forgery. Do not use the project as the sole basis for disciplinary or legal decisions.
+
+## Repository map
+
+```text
+stegalight/
+├── core_crypto_ecc/    Classical payloads, ECC and optical encoding
+├── steganet_ml/        Neural modem, geometry and camera-channel research
+├── decoder_api/        FastAPI service, investigator portal and registry
+├── desktop_agent/     Windows overlay, compositor and watchdog
+├── cinema_engine/     Video watermarking and temporal recovery
+├── web_sdk/           Browser integration
+├── deploy/            Reverse proxy example
+├── scripts/           Windows build, deployment and evidence tools
+├── tests/             Regression and integration tests
+├── docs/              Public documentation and technical notes
+└── PHASE*_REPORT.md   Historical research reports
 ```
 
-## Install and verify (Windows PowerShell)
+Generated checkpoints, local registries, raw camera captures, credentials, installation artifacts, and logs do not belong in Git.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt --extra-index-url https://download.pytorch.org/whl/cu128
-.\.venv\Scripts\python.exe -m pytest tests/test_phase1.py tests/test_phase2.py -v --junitxml=artifacts/phase2_pytest.xml
-.\.venv\Scripts\python.exe -m steganet_ml.diagnostics --device cuda
-```
+## Documentation
 
-`requirements.txt` lists direct dependencies; `requirements-lock.txt` records
-the verified Python 3.11 environment with CUDA 12.8 PyTorch/TorchVision.
-On CPU-only machines, install `torch torchvision` from the official CPU index
-`https://download.pytorch.org/whl/cpu`, then install `requirements.txt` instead
-of the CUDA-specific lock file. Use `--device cpu` for gallery generation.
-The setup commands verify Phases 1/2; the full Phase 3 suite also requires the
-trained checkpoint and held-out benchmark artifacts from the workflow below.
-Tests write measured PSNR, pre-ECC BER, confidence, and SNR to
-`artifacts/phase1_metrics.json`.
+- [Getting started](docs/GETTING_STARTED.md) — environment, server, agent and Docker.
+- [Architecture and trust boundaries](docs/ARCHITECTURE.md)
+- [Model card and artifact verification](docs/MODEL_CARD.md)
+- [Evaluation and limitations](docs/EVALUATION.md)
+- [Technical optical-engine notes](docs/OPTICAL_ENGINE_NOTES.md)
+- [Security and responsible disclosure](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+- [Development history](CHANGELOG.md)
+- [Initial release notes](docs/RELEASE_NOTES.md)
 
-## Usage
+## Contributing
 
-```python
-from PIL import Image
-import numpy as np
-from core_crypto_ecc.payload import (
-    StegaPayload, machine_name_to_id, timestamp_min_from_datetime,
-    timestamp_min_to_datetime, IST,
-)
-from core_crypto_ecc.optical_dsss import (
-    apply_watermark_to_screen, decode_screen_capture, generate_watermark_tile,
-)
+Research reproducibility, independent field tests, privacy-preserving deployment, cross-platform support, accessibility and careful security review are particularly useful contributions. Share a minimal synthetic reproduction whenever possible rather than uploading private workplace material.
 
-payload = StegaPayload(
-    user_id=4829,
-    machine_id=machine_name_to_id("BLR-FIN-09"),
-    timestamp_min=timestamp_min_from_datetime(),
-)
-screen = np.asarray(Image.open("screen.png").convert("RGB"))
-marked = apply_watermark_to_screen(screen, payload, max_delta=6.0)
-Image.fromarray(marked).save("watermarked.png")
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md).
 
-result = decode_screen_capture(marked)
-if result.decoded_payload is not None:
-    recovered = result.decoded_payload
-    print(recovered.user_id, recovered.machine_id)
-    print(timestamp_min_to_datetime(recovered.timestamp_min, tz=IST))
-    print(result.bit_error_rate, result.confidence_score, result.snr_db)
+## Citation
 
-tile = generate_watermark_tile(payload, strength=15.0)  # camera calibration
-```
+If you build on StegaLight in your research, cite the repository and exact commit or release used. A machine-readable citation is available in [CITATION.cff](CITATION.cff).
 
-All images use **RGB** and pixel levels 0–255. The residual tile is float32;
-blended screens are uint8. `strength` aliases `max_delta`, a maximum absolute
-channel change, not an opacity. The tile is periodic; cropped captures require
-no original image, expected payload, machine registry, or crop coordinates.
+## License
 
-## Payload format
+StegaLight is released under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party dependencies and bundled assets retain their own licenses.
 
-Big-endian bytes: user ID (3), machine ID (2), UTC Unix minutes modulo 65536
-(2), CRC-8/ATM (1). Reed-Solomon adds 8 parity bytes, producing 16 bytes / 128
-MSB-first bits. CRC-8 uses polynomial 0x07, initial value 0, no reflection or
-final XOR. Machine names use case-sensitive UTF-8 CRC-16/CCITT-FALSE,
-polynomial 0x1021, initial value 0xffff.
+Use responsibly and only on systems and content you are authorized to test.
 
-The name `BLR-FIN-09` hashes to **37637**. Only this ID is encoded. A registry
-must map IDs back to machine names and handle 16-bit hash collisions.
-Timestamps repeat every 45 days, 12 hours, 16 minutes; conversion selects the
-occurrence nearest an aware reference, defaulting to the current UTC time.
-An external reference is required for older captures. IST is UTC+05:30.
+---
 
-## Optical implementation
+<div align="center">
 
-- Seed 42 creates 128 zero-mean, RMS-one orthogonal carriers with disjoint
-  conjugate Fourier supports. Payload carriers favor 8.53–20 pixel wavelengths;
-  all watermark energy remains strictly within 6–20 pixels.
-- Four fixed Fourier peaks and a separate known pilot provide similarity
-  acquisition and FFT cyclic phase alignment. All complete and partial tiles
-  contribute to folded averages.
-- The scalar wave maps to blue-yellow `[-0.5,-0.5,1]` plus a subtle achromatic
-  `[0.7,0.7,0.7]` component, normalized to a strict maximum channel delta.
-- Tone reservation reduces peaks using unused band-limited degrees of freedom.
-  It preserves the payload, pilot, sync peaks, and noise measurement modes;
-  hard clipping is not used to create the residual waveform.
-- Gaussian background subtraction and local contrast weighting suppress host
-  text/UI interference. Chroma decoding is attempted first, then luminance
-  decoding for JPEG captures. Soft correlations supply optional RS erasures.
-- Similarity acquisition estimates isotropic scale in [0.5,2] and rotation
-  from peak pairs. Pilot/ECC decoding resolves the 180° peak ambiguity.
+Created by **Vandan Sharma** · Research made open for others to inspect, reproduce, and improve.
 
-## Limits and diagnostics
-
-RS(16,8) guarantees **four erroneous bytes**, or errors/erasures satisfying
-`2*errors + erasures <= 8`. It does **not** guarantee 25 arbitrary scattered
-bit errors. The suite verifies 25 random flips confined to four bytes, full
-four-byte corruption, and separately demonstrates failure of unrestricted
-25-bit flips. A 32-bit burst can span five bytes if not byte aligned.
-
-CRC8 is an additional accidental-error check; it cannot eliminate all false
-positives and is not authentication. Deterministic public carriers also do not
-provide cryptographic resistance to deliberate watermark removal or forgery.
-
-`bit_error_rate` is hard-bit disagreement with the successfully recovered
-codeword, not independently measured ground-truth BER; it is `None` on failure.
-Tests know the true payload and measure raw BER independently. `snr_db` estimates
-per-bit projection SNR using unoccupied modes. `confidence_score` is a heuristic,
-not a calibrated forensic probability. Failed decodes have confidence zero.
-
-The successful JPEG tests are a reproducible simulation (Gaussian sigma=1,
-Pillow quality=60, explicitly forced 4:2:0), not a live WhatsApp or real-camera
-certification. Similarity transforms are tested separately. Perspective,
-nonuniform scale, glare, moiré, arbitrary hosts, and combined geometric/JPEG
-distortions require further validation; no universal recovery claim is made.
-
-See [PHASE1_REPORT.md](PHASE1_REPORT.md) for the measured verification results.
-
-## Phase 2: differentiable camera simulation
-
-```python
-import torch
-from steganet_ml import generate_ui_batch, DifferentiableS2CChannel
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-rng = torch.Generator(device=device).manual_seed(42)
-background = generate_ui_batch(8, theme="mixed", device=device, generator=rng)
-residual = torch.zeros_like(background, requires_grad=True)
-channel = DifferentiableS2CChannel().to(device)
-capture = channel(background + residual, severity=0.5, generator=rng)
-capture.captured_image.square().mean().backward()
-
-print(capture.homography_matrix.shape)  # (8,3,3), source -> capture pixels
-print(capture.corner_offsets.shape)    # (8,4,2), TL/TR/BR/BL
-print(residual.grad.norm())
-
-# Independent stage ablations use the same return type and identity geometry
-# when perspective is disabled.
-jpeg_only = DifferentiableS2CChannel(stages=("diff_jpeg_420",)).to(device)
-```
-
-Outputs are BCHW RGB tensors in [0,1]. Severity zero is an exact identity,
-including the geometric metadata. Homographies use pixel-center coordinates;
-`warp_perspective(image, H)` implements source-to-capture H with inverse
-sampling. To undo geometry, call it with `torch.linalg.inv(H)`. Only visible
-interiors can be restored; cropping and resampling lose information.
-
-The physical order is glare/ambient/vignetting, curved RGB moiré,
-perspective/crop, defocus/motion blur, white balance/gamma/shot/read noise,
-then JPEG 4:2:0. JPEG uses standard quantization tables, half-resolution chroma,
-exact 8×8 DCT, and quality `100 - 50*severity`. Rounding and clipping use
-surrogate straight-through gradients; this is a differentiable augmentation,
-not a byte-stream codec or calibrated camera model. No Kornia is required.
-
-Same-device generators replay a draw; CPU/CUDA randomness need not agree.
-The batch generator and channel never change global random seeds or thread
-counts. CUDA `grid_sample` backward can be nondeterministic. Library inputs
-must be float32 or float64 in [0,1]; shape/dtype/severity checks avoid copying
-or synchronizing the whole image during training.
-
-`PHASE2_REPORT.md` records CPU/GPU throughput and gradient checks. The
-diagnostic command consumes `artifacts/phase2_metrics.json` and the JUnit
-file from the combined test run, and exports
-`artifacts/phase2_s2c_gallery.png`. Benchmark timings exclude UI generation
-and transfer and include forward plus backward on batch 8 at 256×256.
-
-For camera windows over a larger screen, Phase 3 uses
-`DifferentiableS2CChannel(capture_size=256)` with a 512×512 input canvas or
-`capture_size=512` with a 1024×1024 canvas. The warp samples the capture
-window from the surrounding screen at the same severity and stage settings.
-The default `capture_size=None` preserves the original Phase 2 behavior.
-
-## Phase 3: pilot-only neural optical modem
-
-The 256x256 encoder retains 128 orthogonal data carriers and uses 48 balanced
-conjugate pilot frequency pairs. The active sync amplitude is zero. Data/pilot
-modes are confined to radial indices 13..19.5; crest reduction stays inside
-6..20px wavelengths and leaves all 76 unoccupied annular noise bins empty.
-Nominal pilot amplitude is at most 0.65 times aggregate data amplitude;
-actual data/pilot/tone-reservation energy shares are measured in the report.
-
-Active composition uses the full tile, `(screen+repeated).clamp(0,1)`.
-`apply_to_screen(..., use_pedestal=True)` and `embedding_components` retain
-the optional budgeted, clipping-free host pedestal. Tile peak is <=6/255;
-RMS <=0.009935 preserves >=40.05dB PSNR. Full strength is the pre-clamp
-multiplier; boundary clipping can still lose energy and change color ratios.
-
-The projected spatial/spectral coarse rectifier is followed by capture-only
-pilot lock with 48 starts, low-radial acquisition and three local rounds.
-Identity and coarse geometry are retained under the FULL pilot/carrier score.
-This guarantees a score baseline, not a true-error bound or a convex basin.
-The full-patch U-Net and surviving-color seed fallback have no local flow.
-
-Five gated subpixel phase hypotheses use bounded Chase/RS decoding. Fast
-paths erase 0/2/4/6/8 bytes; Chase flips up to three of eight weak individual
-bits and tries 0/4/6 erasures of remaining weak bytes. All CRC-valid words
-are checked against the ORIGINAL hard bits (distance <=20) and ranked by
-original-logit likelihood. Recorded BER uses observed, uncorrected bits.
-This finite list is neither a universal 20-error decoder nor a zero-FPR proof.
-The Phase 1 default `decode_bits_to_payload` remains unchanged.
-
-Presence combines the learned head, local pilot support and calibrated
-per-bin data/noise spectral-energy ratio from the SAME annulus. It has no
-exact F-distribution guarantee under UI texture, clipping and interpolation.
-Calibration uses seed 610081; selection uses development seed 710021.
-The benchmarks use seeds 811179 and 941319 with the same frozen checkpoint.
-The 256×256 benchmark tracks single-tile regression floors. The 512×512
-benchmark measures the 90% acceptance target for predicted and oracle
-geometry at every severity. See [PHASE3_REPORT.md](PHASE3_REPORT.md) for
-measured recovery, PSNR and false positives.
-
-Multi-tile inference lifts coarse geometry from four corner crops and the
-center to a shared projective fit. A folded pilot Z-score below 7 triggers
-wider pose acquisition. The decoder unwarps the capture onto a period-aligned
-canvas, denoises its visible tiles, and folds their fields and color references
-modulo 256 before estimating the common cyclic phase. Visibility and saturation
-weights preserve useful pixels across partial tiles. Each capture contributes
-one fused bit vector to the presence, pilot and energy gate and the subsequent
-RS/CRC8 search. Repairs of 16 or more bits also need strong soft correlation,
-with at most 9% of the observed logit magnitude on the changed bits. The oracle
-supplies exact global geometry and uses the same unwarp, fold, phase and
-decoding policy.
-
-Checkpoint format is 5. Only trainable parameters were migrated from format
-4; deterministic pilot/support buffers are regenerated. Prior sources, weights
-and reports remain in `artifacts/phase3_before_completion_fix`.
-
-```powershell
-.\.venv\Scripts\python.exe -m steganet_ml.evaluate --device cuda
-.\.venv\Scripts\python.exe -m pytest -v --junitxml=artifacts/phase3_pytest.xml
-.\.venv\Scripts\python.exe -m steganet_ml.evaluate --report-only
-```
-
-```python
-from steganet_ml.model import StegaNetPipeline
-pipeline = StegaNetPipeline.load_checkpoint("artifacts/steganet_phase3.pt", "cuda")
-tile = pipeline.encode_payload(payload)
-marked = pipeline.apply_to_screen(background, tile)
-result = pipeline.decode_capture(captured_image)  # RGB 256x256
-result = pipeline.decode_multitile_capture(camera_crop)  # RGB CHW, H and W >= 256
-```
+</div>
